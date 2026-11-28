@@ -1,0 +1,147 @@
+dataset:
+  name: telco_customer
+  version: 1
+  description: IBM Telco Customer Churn dataset
+
+settings:
+  unexpected_columns: warning
+
+columns:
+  - name: customerID
+    type: string
+    required: true
+    severity: error
+
+  - name: gender
+    type: string
+    required: true
+    allowed_values: ["Male", "Female"]
+    severity: error
+
+  - name: SeniorCitizen
+    type: integer
+    required: true
+    allowed_values: [0, 1]
+    severity: error
+
+  - name: Partner
+    type: string
+    required: true
+    allowed_values: ["Yes", "No"]
+    severity: error
+
+  - name: Dependents
+    type: string
+    required: true
+    allowed_values: ["Yes", "No"]
+    severity: error
+
+  - name: tenure
+    type: integer
+    required: true
+    min: 0
+    severity: error
+
+  - name: PhoneService
+    type: string
+    required: true
+    allowed_values: ["Yes", "No"]
+    severity: error
+
+  - name: MultipleLines
+    type: string
+    required: true
+    allowed_values: ["Yes", "No", "No phone service"]
+    severity: error
+
+  - name: InternetService
+    type: string
+    required: true
+    allowed_values: [DSL, Fiber optic, "No"]
+    severity: error
+
+  - name: OnlineSecurity
+    type: string
+    required: true
+    allowed_values: ["Yes", "No", "No internet service"]
+    severity: error
+
+  - name: OnlineBackup
+    type: string
+    required: true
+    allowed_values: ["Yes", "No", "No internet service"]
+    severity: error
+
+  - name: DeviceProtection
+    type: string
+    required: true
+    allowed_values: ["Yes", "No", "No internet service"]
+    severity: error
+
+  - name: TechSupport
+    type: string
+    required: true
+    allowed_values: ["Yes", "No", "No internet service"]
+    severity: error
+
+  - name: StreamingTV
+    type: string
+    required: true
+    allowed_values: ["Yes", "No", "No internet service"]
+    severity: error
+
+  - name: StreamingMovies
+    type: string
+    required: true
+    allowed_values: ["Yes", "No", "No internet service"]
+    severity: error
+
+  - name: Contract
+    type: string
+    required: true
+    allowed_values:
+      - "Month-to-month"
+      - "One year"
+      - "Two year"
+    severity: error
+
+  - name: PaperlessBilling
+    type: string
+    required: true
+    allowed_values: ["Yes", "No"]
+    severity: error
+
+  - name: PaymentMethod
+    type: string
+    required: true
+    allowed_values:
+      - "Electronic check"
+      - "Mailed check"
+      - "Bank transfer (automatic)"
+      - "Credit card (automatic)"
+    severity: error
+
+  - name: MonthlyCharges
+    type: decimal
+    required: true
+    min: 0
+    severity: error
+
+  - name: TotalCharges
+    type: decimal
+    required: false
+    allow_blank: true
+    min: 0
+    severity: error
+
+  - name: Churn
+    type: string
+    required: true
+    allowed_values: ["Yes", "No"]
+    severity: error
+
+constraints:
+  - name: unique_customer_id
+    type: unique
+    columns: [customerID]
+    severity: error

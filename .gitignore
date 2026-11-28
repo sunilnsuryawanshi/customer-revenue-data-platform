@@ -5,3 +5,7 @@ __pycache__/
 .ipynb_checkpoints/
 .pytest_cache/
 .ruff_cache/
+
+# Raw source datasets
+/data/raw/*
+!/data/raw/.gitkeep

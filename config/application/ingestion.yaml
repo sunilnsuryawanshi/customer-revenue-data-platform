@@ -1,0 +1,23 @@
+
+config_name: ingestion
+version: 1
+
+ingestion:
+  batch_size: 1000
+  allow_partial_success: true
+
+  max_retries: 3
+  retry_backoff_seconds:
+    - 5
+    - 10
+    - 20
+
+  snapshot_directory: data/snapshots
+  successful_snapshot_retention_days: 30
+  failed_snapshot_retention_days: 14
+
+  recovery_max_attempts: 5
+
+  quarantine_warning_threshold_percent: 10
+  quarantine_critical_threshold_percent: 50
+  quarantine_alert_minimum_rows: 100

@@ -1,0 +1,16 @@
+
+config_name: source
+version: 1
+
+source:
+  name: telco_customer
+  format: csv
+  path: data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv
+  encoding: utf-8
+  delimiter: ","
+  has_header: true
+  header_row: 1
+  sheet_name: null
+  record_path: null
+  schema_name: telco_customer
+  schema_version: 1

@@ -1,46 +1,17 @@
+from sqlalchemy import URL, create_engine
 
-import os
-
-from dotenv import load_dotenv
-from sqlalchemy import URL, create_engine, text
-from pathlib import Path
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-
-load_dotenv(BASE_DIR / ".env", override=True)
+from config.settings import database_settings
 
 DATABASE_URL = URL.create(
     drivername="postgresql+psycopg",
-    username=os.getenv("POSTGRES_USER"),
-    password=os.getenv("POSTGRES_PASSWORD"),
-    host=os.getenv("POSTGRES_HOST"),
-    port=int(os.getenv("POSTGRES_PORT", "5432")),
-    database=os.getenv("POSTGRES_DB"),
+    username=database_settings.username,
+    password=database_settings.password.get_secret_value(),
+    host=database_settings.host,
+    port=database_settings.port,
+    database=database_settings.database,
 )
 
 engine = create_engine(
     DATABASE_URL,
     pool_pre_ping=True,
 )
-
-def test_connection():
-    with engine.connect() as connection:
-        result = connection.execute(
-            text("""
-                SELECT
-                    current_database(),
-                    current_user,
-                    version();
-            """)
-        )
-
-        database, user, version = result.fetchone()
-
-        print("Database connection successful!")
-        print(f"Database: {database}")
-        print(f"User: {user}")
-        print(f"PostgreSQL: {version}")
-
-
-if __name__ == "__main__":
-    test_connection()

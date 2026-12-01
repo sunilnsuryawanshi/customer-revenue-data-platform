@@ -1,0 +1,9 @@
+
+config_name: application
+version: 1
+
+application:
+  name: customer-revenue-data-platform
+  environment: development
+  log_level: INFO
+  timezone: UTC

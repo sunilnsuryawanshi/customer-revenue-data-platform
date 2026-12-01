@@ -12,11 +12,12 @@ from uuid import UUID
 import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 
 from config.config_loader import BASE_DIR, load_config_bundle
 from config.database import engine as default_engine
 from config.schema_loader import load_schema
+from ingestion.retry_manager import RetryManager
 from ingestion.snapshot_manager import SnapshotStorage
 from ingestion.source_reader import calculate_checksum, iter_source_batches
 from validation.models import ValidationIssue
@@ -151,6 +152,7 @@ class IngestionService:
         database_engine: Engine = default_engine,
         storage: SnapshotStorage | None = None,
         lease_duration_seconds: int = 300,
+        retry_manager: RetryManager | None = None,
     ) -> None:
         if lease_duration_seconds <= 0:
             raise ValueError("Lease duration must be positive.")
@@ -158,6 +160,11 @@ class IngestionService:
         self.engine = database_engine
         self.storage = storage or SnapshotStorage.from_config()
         self.lease_duration_seconds = lease_duration_seconds
+        self.retry_manager = retry_manager or RetryManager(
+            database_engine=database_engine,
+            lease_duration_seconds=lease_duration_seconds,
+            permanent_exceptions=(DataQualityError,),
+        )
 
     @staticmethod
     def _json_safe(value: Any) -> Any:
@@ -587,153 +594,6 @@ class IngestionService:
             },
         )
 
-    @staticmethod
-    def _failure_metadata(exc: Exception) -> tuple[str, bool]:
-        """Classify processing failures and retry eligibility."""
-
-        if isinstance(exc, DataQualityError):
-            return "data_quality_failure", False
-
-        if isinstance(
-            exc,
-            (OperationalError, TimeoutError, ConnectionError),
-        ):
-            return "transient_database_or_connection_failure", True
-
-        if isinstance(exc, (FileNotFoundError, ValueError, TypeError)):
-            return "source_or_configuration_failure", False
-
-        if isinstance(exc, SQLAlchemyError):
-            return "database_failure", False
-
-        return "ingestion_processing_failure", False
-
-    def _mark_failed(
-        self,
-        ingestion_id: UUID,
-        worker_id: str,
-        lease_generation: int,
-        rows_read: int,
-        exc: Exception,
-        bundle,
-    ) -> None:
-        """
-        Record failure after the main load transaction has rolled back.
-
-        A worker that has lost its lease is not allowed to finalize failure.
-        """
-
-        error_code, transient = self._failure_metadata(exc)
-        error_message = (f"{type(exc).__name__}: {exc!s}")[:2000]
-
-        with self.engine.begin() as connection:
-            lease = (
-                connection.execute(
-                    text("""
-                        SELECT
-                            l.worker_id,
-                            l.lease_generation,
-                            l.status AS lease_status,
-                            l.lease_expires_at > clock_timestamp()
-                                AS lease_valid,
-                            r.status AS ingestion_status,
-                            r.attempt_number
-
-                        FROM audit.ingestion_leases AS l
-
-                        JOIN audit.ingestion_runs AS r
-                          ON r.ingestion_id = l.ingestion_id
-
-                        WHERE l.ingestion_id = :ingestion_id
-
-                        FOR UPDATE OF l, r
-                    """),
-                    {"ingestion_id": ingestion_id},
-                )
-                .mappings()
-                .one_or_none()
-            )
-
-            if lease is None:
-                return
-
-            if (
-                lease["worker_id"] != worker_id
-                or lease["lease_generation"] != lease_generation
-                or lease["lease_status"] != "active"
-                or not lease["lease_valid"]
-                or lease["ingestion_status"] != "running"
-            ):
-                return
-
-            retry_delay = None
-
-            if transient and bundle is not None:
-                ingestion_config = bundle.ingestion.data
-                attempt_number = lease["attempt_number"]
-
-                if attempt_number <= ingestion_config.max_retries:
-                    retry_delays = ingestion_config.retry_backoff_seconds
-
-                    if retry_delays:
-                        retry_delay = retry_delays[
-                            min(
-                                attempt_number - 1,
-                                len(retry_delays) - 1,
-                            )
-                        ]
-
-            connection.execute(
-                text("""
-                    UPDATE audit.ingestion_runs
-                    SET
-                        status = 'failed',
-                        completed_at = clock_timestamp(),
-                        last_activity_at = clock_timestamp(),
-                        rows_read = :rows_read,
-                        rows_inserted = 0,
-                        rows_rejected = 0,
-                        error_code = :error_code,
-                        error_message = :error_message,
-                        next_retry_at = CASE
-                            WHEN CAST(:retry_delay AS DOUBLE PRECISION) IS NULL
-                                THEN NULL
-                            ELSE clock_timestamp()
-                                + make_interval(
-                                    secs => CAST(
-                                        :retry_delay AS DOUBLE PRECISION
-                                    )
-                                )
-                        END
-
-                    WHERE ingestion_id = :ingestion_id
-                      AND status = 'running'
-                """),
-                {
-                    "ingestion_id": ingestion_id,
-                    "rows_read": rows_read,
-                    "error_code": error_code,
-                    "error_message": error_message,
-                    "retry_delay": retry_delay,
-                },
-            )
-
-            connection.execute(
-                text("""
-                    UPDATE audit.ingestion_leases
-                    SET status = 'revoked'
-                    WHERE ingestion_id = :ingestion_id
-                      AND worker_id = :worker_id
-                      AND lease_generation = :lease_generation
-                      AND status = 'active'
-                """),
-                {
-                    "ingestion_id": ingestion_id,
-                    "worker_id": worker_id,
-                    "lease_generation": lease_generation,
-                },
-            )
-
     def process(
         self,
         ingestion_id: UUID,
@@ -889,15 +749,17 @@ class IngestionService:
             raise
 
         except Exception as exc:
-            # The main transaction has rolled back before this point.
+            # The main load transaction has rolled back before this point.
+            # RetryManager owns failure classification, retry scheduling,
+            # audit persistence and lease revocation.
             try:
-                self._mark_failed(
+                self.retry_manager.record_failure(
                     ingestion_id=ingestion_id,
                     worker_id=worker_id,
                     lease_generation=lease_generation,
                     rows_read=rows_read,
                     exc=exc,
-                    bundle=bundle,
+                    config_bundle=bundle,
                 )
             except SQLAlchemyError:
                 # Recovery handles unfinished ingestion if PostgreSQL

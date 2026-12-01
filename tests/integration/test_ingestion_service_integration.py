@@ -6,9 +6,11 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 from config.database import engine
 from ingestion.ingestion_service import (
+    DataQualityError,
     IngestionService,
     LeaseLostError,
 )
@@ -181,8 +183,29 @@ def read_ingestion_state(ingestion_id: uuid.UUID):
                         rows_inserted,
                         rows_rejected,
                         error_code,
-                        error_message
+                        error_message,
+                        next_retry_at,
+                        attempt_number
                     FROM audit.ingestion_runs
+                    WHERE ingestion_id = :ingestion_id
+                """),
+                {"ingestion_id": ingestion_id},
+            )
+            .mappings()
+            .one()
+        )
+
+
+def read_lease_state(ingestion_id: uuid.UUID):
+    with engine.connect() as connection:
+        return (
+            connection.execute(
+                text("""
+                    SELECT
+                        worker_id,
+                        lease_generation,
+                        status
+                    FROM audit.ingestion_leases
                     WHERE ingestion_id = :ingestion_id
                 """),
                 {"ingestion_id": ingestion_id},
@@ -425,6 +448,139 @@ def test_failure_after_first_batch_rolls_back_all_loaded_records(
     assert state["rows_inserted"] == 0
 
     # The first batch must also have rolled back.
+    assert count_raw_records(case["ingestion_id"]) == 0
+    assert count_quarantined_records(case["ingestion_id"]) == 0
+
+
+def test_transient_processing_failure_is_scheduled_by_retry_manager(
+    ingestion_factory,
+    monkeypatch,
+):
+    case = ingestion_factory([make_customer("TRANSIENT-001")])
+
+    service = IngestionService(
+        database_engine=engine,
+        storage=case["storage"],
+    )
+
+    class SimulatedSerializationFailure(Exception):
+        pgcode = "40001"
+
+    def fail_during_batch_preparation(*args, **kwargs):
+        raise OperationalError(
+            "simulated statement",
+            {},
+            SimulatedSerializationFailure("serialization failure"),
+        )
+
+    monkeypatch.setattr(
+        service,
+        "_prepare_batch",
+        fail_during_batch_preparation,
+    )
+
+    with pytest.raises(OperationalError):
+        service.process(
+            ingestion_id=case["ingestion_id"],
+            worker_id=case["worker_id"],
+        )
+
+    state = read_ingestion_state(case["ingestion_id"])
+    lease = read_lease_state(case["ingestion_id"])
+
+    assert state["status"] == "failed"
+    assert state["error_code"] == "transient_database_failure"
+    assert state["next_retry_at"] is not None
+    assert state["attempt_number"] == 1
+    assert lease["status"] == "revoked"
+
+    # The processing transaction must have rolled back completely.
+    assert count_raw_records(case["ingestion_id"]) == 0
+    assert count_quarantined_records(case["ingestion_id"]) == 0
+
+
+def test_permanent_data_quality_failure_is_not_scheduled_for_retry(
+    ingestion_factory,
+    monkeypatch,
+):
+    case = ingestion_factory([make_customer("PERMANENT-001")])
+
+    service = IngestionService(
+        database_engine=engine,
+        storage=case["storage"],
+    )
+
+    def fail_with_data_quality_error(*args, **kwargs):
+        raise DataQualityError("Simulated non-retryable data-quality failure.")
+
+    monkeypatch.setattr(
+        service,
+        "_prepare_batch",
+        fail_with_data_quality_error,
+    )
+
+    with pytest.raises(
+        DataQualityError,
+        match="Simulated non-retryable data-quality failure",
+    ):
+        service.process(
+            ingestion_id=case["ingestion_id"],
+            worker_id=case["worker_id"],
+        )
+
+    state = read_ingestion_state(case["ingestion_id"])
+    lease = read_lease_state(case["ingestion_id"])
+
+    assert state["status"] == "failed"
+    assert state["error_code"] == "permanent_processing_failure"
+    assert state["next_retry_at"] is None
+    assert state["attempt_number"] == 1
+    assert lease["status"] == "revoked"
+
+    assert count_raw_records(case["ingestion_id"]) == 0
+    assert count_quarantined_records(case["ingestion_id"]) == 0
+
+
+def test_lost_lease_does_not_delegate_failure_recording(
+    ingestion_factory,
+    monkeypatch,
+):
+    case = ingestion_factory([make_customer("LOST-LEASE-001")])
+
+    with engine.begin() as connection:
+        connection.execute(
+            text("""
+                UPDATE audit.ingestion_leases
+                SET status = 'revoked'
+                WHERE ingestion_id = :ingestion_id
+            """),
+            {"ingestion_id": case["ingestion_id"]},
+        )
+
+    service = IngestionService(
+        database_engine=engine,
+        storage=case["storage"],
+    )
+
+    def fail_if_called(**kwargs):
+        pytest.fail("A worker without a valid lease must not record failure.")
+
+    monkeypatch.setattr(
+        service.retry_manager,
+        "record_failure",
+        fail_if_called,
+    )
+
+    with pytest.raises(LeaseLostError):
+        service.process(
+            ingestion_id=case["ingestion_id"],
+            worker_id=case["worker_id"],
+        )
+
+    state = read_ingestion_state(case["ingestion_id"])
+
+    assert state["status"] == "running"
+    assert state["next_retry_at"] is None
     assert count_raw_records(case["ingestion_id"]) == 0
     assert count_quarantined_records(case["ingestion_id"]) == 0
 

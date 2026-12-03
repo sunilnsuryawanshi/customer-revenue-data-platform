@@ -9,5 +9,19 @@ __pycache__/
 # Raw source datasets
 /data/raw/*
 !/data/raw/.gitkeep
+
 # Immutable source snapshots
 /data/snapshots/
+
+# Files waiting to be ingested
+/data/incoming/*
+!/data/incoming/.gitkeep
+
+# Airflow runtime files
+/airflow/logs/
+/airflow/state/
+
+
+# Processed source files
+/data/processed/*
+!/data/processed/.gitkeep

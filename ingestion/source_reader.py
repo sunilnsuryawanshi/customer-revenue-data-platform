@@ -189,6 +189,8 @@ def _csv_batches(
     """Read CSV records with logical and physical source positions."""
 
     encoding = _config_value(source_config, "encoding", "utf-8")
+    if encoding.lower().replace("_", "-") == "utf-8":
+        encoding = "utf-8-sig"
     delimiter = _config_value(source_config, "delimiter", ",")
     has_header = _config_value(source_config, "has_header", True)
     header_row = _config_value(source_config, "header_row", 1)
@@ -205,7 +207,7 @@ def _csv_batches(
             encoding=encoding,
             newline="",
         ) as file:
-            reader = csv.reader(file, delimiter=delimiter)
+            reader = csv.reader(file, delimiter=delimiter, strict=True,)
 
             previous_physical_line = 0
 

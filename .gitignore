@@ -25,3 +25,15 @@ __pycache__/
 # Processed source files
 /data/processed/*
 !/data/processed/.gitkeep
+
+# dbt transformation environment
+/transformation/.venv/
+/transformation/.env
+
+# dbt generated artifacts
+/transformation/target/
+/transformation/logs/
+/transformation/dbt_packages/
+
+# dbt local state
+/transformation/.user.yml

@@ -30,3 +30,8 @@ norecursedirs = [
     ".venv",
     "__pycache__",
 ]
+
+[tool.uv.workspace]
+members = [
+    "transformation",
+]

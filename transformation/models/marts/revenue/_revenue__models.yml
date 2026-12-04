@@ -1,0 +1,29 @@
+version: 2
+
+models:
+  - name: fct_customer_revenue
+    description: Customer-level revenue, tenure, and churn metrics.
+
+    columns:
+      - name: customer_id
+        data_tests:
+          - not_null
+          - unique
+
+      - name: tenure
+        data_tests:
+          - not_null
+
+      - name: monthly_charges
+        data_tests:
+          - not_null
+
+      - name: customer_status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["Active", "Churned"]
+
+      - name: estimated_annual_revenue
+        data_tests:
+          - not_null

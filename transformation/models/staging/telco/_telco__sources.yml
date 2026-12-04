@@ -1,0 +1,23 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: raw
+    description: Raw customer data loaded by the Python ingestion pipeline.
+
+    tables:
+      - name: customers
+        description: Original Telco customer records with ingestion metadata.
+
+        columns:
+          - name: raw_customer_id
+            description: Unique raw record identifier.
+
+          - name: ingestion_id
+            description: Identifier of the ingestion execution.
+
+          - name: customerID
+            description: Original customer identifier.
+
+          - name: ingested_at
+            description: Timestamp when the record was ingested.

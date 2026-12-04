@@ -1,0 +1,40 @@
+version: 2
+
+models:
+  - name: stg_telco_customers
+    description: Cleaned and typed customer records from the raw Telco dataset.
+
+    columns:
+      - name: raw_customer_id
+        data_tests:
+          - not_null
+          - unique
+
+      - name: ingestion_id
+        data_tests:
+          - not_null
+
+      - name: customer_id
+        data_tests:
+          - not_null
+          - unique
+
+      - name: senior_citizen
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+
+      - name: tenure
+        data_tests:
+          - not_null
+
+      - name: monthly_charges
+        data_tests:
+          - not_null
+
+      - name: churn
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["Yes", "No"]

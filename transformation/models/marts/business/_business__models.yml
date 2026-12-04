@@ -1,0 +1,47 @@
+version: 2
+
+models:
+  - name: customer_revenue_summary
+    columns:
+      - name: total_customers
+        data_tests:
+          - not_null
+      - name: churn_rate_percentage
+        data_tests:
+          - not_null
+
+  - name: customer_contract_analysis
+    columns:
+      - name: contract
+        data_tests:
+          - not_null
+          - unique
+      - name: total_customers
+        data_tests:
+          - not_null
+
+  - name: customer_service_analysis
+    columns:
+      - name: total_customers
+        data_tests:
+          - not_null
+
+  - name: customer_payment_analysis
+    columns:
+      - name: payment_method
+        data_tests:
+          - not_null
+          - unique
+      - name: total_customers
+        data_tests:
+          - not_null
+
+  - name: customer_tenure_analysis
+    columns:
+      - name: tenure_segment
+        data_tests:
+          - not_null
+          - unique
+      - name: total_customers
+        data_tests:
+          - not_null

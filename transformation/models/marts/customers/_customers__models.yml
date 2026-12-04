@@ -1,0 +1,23 @@
+version: 2
+
+models:
+  - name: dim_customers
+    description: Customer dimension containing demographic, service, and contract attributes.
+
+    columns:
+      - name: customer_id
+        data_tests:
+          - not_null
+          - unique
+
+      - name: gender
+        data_tests:
+          - not_null
+
+      - name: contract
+        data_tests:
+          - not_null
+
+      - name: payment_method
+        data_tests:
+          - not_null

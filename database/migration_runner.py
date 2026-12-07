@@ -1,15 +1,13 @@
-
+import hashlib
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter_ns
-import hashlib
-import re
 
 from sqlalchemy import text
 
 from config.database import engine
-
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "sql"
 
@@ -111,7 +109,6 @@ def discover_migrations(
             )
 
         version = int(match.group("version"))
-        name = match.group("name")
 
         if version in discovered_versions:
             raise ValueError(
@@ -554,6 +551,107 @@ def migration_lock(connection):
             raise
 
 
+
+def bootstrap_migration_history() -> None:
+    """
+    Initialize migration history only for a fresh database.
+
+    Migration 013 creates audit.schema_migrations.
+    Existing application objects without migration history
+    indicate an inconsistent database and must not be repaired
+    automatically.
+    """
+
+    table_exists_query = text("""
+        SELECT to_regclass('audit.schema_migrations') IS NOT NULL;
+    """)
+
+    with engine.connect() as connection:
+        table_exists = connection.execute(
+            table_exists_query
+        ).scalar_one()
+
+    if not table_exists:
+        # Do not initialize migration history over an existing
+        # application database.
+        existing_objects_query = text("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_class AS c
+                JOIN pg_namespace AS n
+                    ON n.oid = c.relnamespace
+                WHERE n.nspname IN (
+                    'raw',
+                    'staging',
+                    'marts',
+                    'audit'
+                )
+                AND c.relkind IN (
+                    'r', 'p', 'v', 'm', 'f', 'S'
+                )
+            );
+        """)
+
+        with engine.connect() as connection:
+            has_existing_objects = connection.execute(
+                existing_objects_query
+            ).scalar_one()
+
+        if has_existing_objects:
+            raise RuntimeError(
+                "Cannot initialize migration history: "
+                "application objects already exist, but "
+                "audit.schema_migrations is missing. "
+                "Verify the database history manually."
+            )
+
+        migrations = discover_migrations()
+
+        bootstrap_migration = next(
+            (
+                migration
+                for migration in migrations
+                if migration.version == 13
+            ),
+            None,
+        )
+
+        if bootstrap_migration is None:
+            raise RuntimeError(
+                "Cannot initialize migration history: "
+                "migration 013 was not found locally."
+            )
+
+        print(
+            "Migration history table not found. "
+            "Initializing using migration 013."
+        )
+
+        with engine.begin() as connection:
+            connection.execute(
+                text("CREATE SCHEMA IF NOT EXISTS audit;")
+            )
+
+        with engine.begin() as connection:
+            execute_migration(
+                connection,
+                bootstrap_migration,
+            )
+
+        print("Migration history initialized successfully.")
+        return
+
+    applied_migrations = get_applied_migrations()
+
+    if 13 not in applied_migrations:
+        raise RuntimeError(
+            "Migration history table exists, but migration 013 "
+            "is not registered. Automatic history repair is "
+            "not supported. Verify the existing database history."
+        )
+
+
+
 def run_migrations() -> list[str]:
     """
     Apply all pending migrations in version order.
@@ -568,36 +666,40 @@ def run_migrations() -> list[str]:
 
     applied_migrations = []
 
-    with engine.connect() as lock_connection:
-        with migration_lock(lock_connection):
-            pending_migrations = get_pending_migrations()
+    with (
+        engine.connect() as lock_connection,
+        migration_lock(lock_connection),
+    ):
+        bootstrap_migration_history()
 
-            if not pending_migrations:
-                print("Database is already up to date.")
-                return applied_migrations
+        pending_migrations = get_pending_migrations()
 
-            for migration in pending_migrations:
-                print(
-                    f"Applying migration "
-                    f"{migration.version:03d}: {migration.name}"
+        if not pending_migrations:
+            print("Database is already up to date.")
+            return applied_migrations
+
+        for migration in pending_migrations:
+            print(
+                f"Applying migration "
+                f"{migration.version:03d}: {migration.name}"
+            )
+
+            with engine.begin() as connection:
+                duration = execute_migration(
+                    connection,
+                    migration,
                 )
 
-                with engine.begin() as connection:
-                    duration = execute_migration(
-                        connection,
-                        migration,
-                    )
-
-                applied_migrations.append(migration.name)
-
-                print(
-                    f"Successfully applied {migration.name} "
-                    f"({duration} ms)"
-                )
+            applied_migrations.append(migration.name)
 
             print(
-                f"\nSuccessfully applied "
-                f"{len(applied_migrations)} migration(s)."
+                f"Successfully applied {migration.name} "
+                f"({duration} ms)"
             )
+
+        print(
+            f"\nSuccessfully applied "
+            f"{len(applied_migrations)} migration(s)."
+        )
 
     return applied_migrations

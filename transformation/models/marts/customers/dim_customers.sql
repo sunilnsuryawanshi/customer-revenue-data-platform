@@ -5,7 +5,7 @@ SELECT
     gender,
     senior_citizen,
     partner,
-    dependents
+    dependents,
 
     -- Phone services
     phone_service,

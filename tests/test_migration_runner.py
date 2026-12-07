@@ -794,6 +794,12 @@ def test_run_migrations_applies_each_migration_independently(
 
     monkeypatch.setattr(
         migration_runner,
+        "bootstrap_migration_history",
+        Mock(),
+    )
+
+    monkeypatch.setattr(
+        migration_runner,
         "acquire_migration_lock",
         acquire_lock,
     )
@@ -815,6 +821,7 @@ def test_run_migrations_applies_each_migration_independently(
         "execute_migration",
         execute,
     )
+
 
     applied = migration_runner.run_migrations()
 
@@ -860,6 +867,12 @@ def test_run_migrations_does_nothing_when_no_migrations_are_pending(
         migration_runner,
         "engine",
         fake_engine,
+    )
+
+    monkeypatch.setattr(
+        migration_runner,
+        "bootstrap_migration_history",
+        Mock(),
     )
 
     monkeypatch.setattr(
@@ -932,6 +945,12 @@ def test_run_migrations_releases_lock_when_migration_fails(
 
     monkeypatch.setattr(
         migration_runner,
+        "bootstrap_migration_history",
+        Mock(),
+    )
+
+    monkeypatch.setattr(
+        migration_runner,
         "acquire_migration_lock",
         acquire_lock,
     )
@@ -967,3 +986,114 @@ def test_run_migrations_releases_lock_when_migration_fails(
     release_lock.assert_called_once_with(
         fake_engine.lock_connection
     )
+
+
+
+def test_bootstrap_initializes_fresh_database(tmp_path, monkeypatch):
+    connection = Mock()
+    connection.execute.side_effect = [
+        Mock(scalar_one=Mock(return_value=False)),
+        Mock(scalar_one=Mock(return_value=False)),
+        Mock(),
+    ]
+
+    fake_engine = Mock()
+    fake_engine.connect.return_value = nullcontext(connection)
+    fake_engine.begin.return_value = nullcontext(connection)
+
+    migration_file = tmp_path / "013_create_schema_migrations.sql"
+    migration_file.write_text("CREATE TABLE audit.schema_migrations (...);")
+
+    migration = MigrationFile(
+        version=13,
+        name=migration_file.name,
+        path=migration_file,
+    )
+
+    execute = Mock()
+
+    monkeypatch.setattr(migration_runner, "engine", fake_engine)
+    monkeypatch.setattr(
+        migration_runner,
+        "discover_migrations",
+        lambda: [migration],
+    )
+    monkeypatch.setattr(
+        migration_runner,
+        "execute_migration",
+        execute,
+    )
+
+    migration_runner.bootstrap_migration_history()
+
+    assert fake_engine.begin.call_count == 2
+    execute.assert_called_once_with(connection, migration)
+
+
+def test_bootstrap_refuses_existing_objects_without_history(monkeypatch):
+    connection = Mock()
+    connection.execute.side_effect = [
+        Mock(scalar_one=Mock(return_value=False)),
+        Mock(scalar_one=Mock(return_value=True)),
+    ]
+
+    fake_engine = Mock()
+    fake_engine.connect.return_value = nullcontext(connection)
+
+    execute = Mock()
+
+    monkeypatch.setattr(migration_runner, "engine", fake_engine)
+    monkeypatch.setattr(
+        migration_runner,
+        "execute_migration",
+        execute,
+    )
+
+    with pytest.raises(RuntimeError, match="application objects already exist"):
+        migration_runner.bootstrap_migration_history()
+
+    fake_engine.begin.assert_not_called()
+    execute.assert_not_called()
+
+
+def test_bootstrap_accepts_valid_existing_history(monkeypatch):
+    connection = Mock()
+    connection.execute.return_value = Mock(
+        scalar_one=Mock(return_value=True)
+    )
+
+    fake_engine = Mock()
+    fake_engine.connect.return_value = nullcontext(connection)
+
+    get_applied = Mock(return_value=[13])
+
+    monkeypatch.setattr(migration_runner, "engine", fake_engine)
+    monkeypatch.setattr(
+        migration_runner,
+        "get_applied_migrations",
+        get_applied,
+    )
+
+    migration_runner.bootstrap_migration_history()
+
+    get_applied.assert_called_once()
+
+
+def test_bootstrap_rejects_history_without_migration_013(monkeypatch):
+    connection = Mock()
+    connection.execute.return_value = Mock(
+        scalar_one=Mock(return_value=True)
+    )
+
+    fake_engine = Mock()
+    fake_engine.connect.return_value = nullcontext(connection)
+
+    monkeypatch.setattr(migration_runner, "engine", fake_engine)
+    monkeypatch.setattr(
+        migration_runner,
+        "get_applied_migrations",
+        Mock(return_value=[1, 2, 3]),
+    )
+
+    with pytest.raises(RuntimeError, match="migration 013"):
+        migration_runner.bootstrap_migration_history()

@@ -313,7 +313,7 @@ with DAG(
     dag_id="customer_ingestion_pipeline",
     description="Discover, ingest and archive customer source files.",
     start_date=datetime(2026, 12, 2, tzinfo=timezone.utc),
-    schedule="*/1 * * * *",
+    schedule="30 20 * * *",  # 02:00 AM IST (20:30 UTC)
     catchup=False,
     max_active_runs=1,
     max_active_tasks=4,

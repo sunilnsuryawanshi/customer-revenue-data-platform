@@ -127,7 +127,7 @@ def test_csv_batches_handle_utf8_bom_in_header(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,
@@ -187,7 +187,7 @@ def test_csv_batches_without_bom(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,
@@ -219,7 +219,7 @@ def test_csv_batches_trim_header_whitespace(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,
@@ -250,7 +250,7 @@ def test_csv_batches_reject_duplicate_headers(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,
@@ -279,7 +279,7 @@ def test_csv_batches_preserve_extra_and_missing_values(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,
@@ -313,7 +313,7 @@ def test_csv_batches_handle_quoted_delimiters(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,
@@ -344,7 +344,7 @@ def test_csv_batches_track_multiline_record_locations(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,
@@ -378,7 +378,7 @@ def test_csv_batches_without_header_use_schema_columns(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": False,
@@ -418,7 +418,7 @@ def test_xlsx_batches_read_configured_worksheet(tmp_path):
         }).to_excel(writer, sheet_name="Customers", index=False)
 
     source_config = {
-        "format": "xlsx",
+        "supported_formats": "xlsx",
         "has_header": True,
         "header_row": 1,
         "sheet_name": "Customers",
@@ -451,7 +451,7 @@ def test_xlsx_batches_respect_configured_header_row(tmp_path):
     ]).to_excel(file_path, header=False, index=False)
 
     source_config = {
-        "format": "xlsx",
+        "supported_formats": "xlsx",
         "has_header": True,
         "header_row": 3,
         "sheet_name": None,
@@ -480,7 +480,7 @@ def test_xlsx_batches_reject_missing_configured_worksheet(tmp_path):
     }).to_excel(file_path, sheet_name="Customers", index=False)
 
     source_config = {
-        "format": "xlsx",
+        "supported_formats": "xlsx",
         "has_header": True,
         "header_row": 1,
         "sheet_name": "MissingSheet",
@@ -508,7 +508,7 @@ def test_json_batches_read_root_array(tmp_path):
     )
 
     source_config = {
-        "format": "json",
+        "supported_formats": "json",
         "encoding": "utf-8",
         "record_path": None,
     }
@@ -542,7 +542,7 @@ def test_json_batches_read_nested_record_path(tmp_path):
     )
 
     source_config = {
-        "format": "json",
+        "supported_formats": "json",
         "encoding": "utf-8",
         "record_path": "data.customers",
     }
@@ -569,7 +569,7 @@ def test_json_batches_reject_invalid_record_path(tmp_path):
     file_path.write_text('{"data": []}', encoding="utf-8")
 
     source_config = {
-        "format": "json",
+        "supported_formats": "json",
         "encoding": "utf-8",
         "record_path": "missing.customers",
     }
@@ -594,7 +594,7 @@ def test_json_batches_reject_non_object_records(tmp_path):
     )
 
     source_config = {
-        "format": "json",
+        "supported_formats": "json",
         "encoding": "utf-8",
         "record_path": None,
     }
@@ -620,7 +620,7 @@ def test_csv_batches_reject_header_only_file(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,
@@ -653,7 +653,7 @@ def test_csv_batches_respect_batch_size(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,
@@ -687,7 +687,7 @@ def test_csv_batches_reject_invalid_delimiter(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": "::",
         "has_header": True,
@@ -714,7 +714,7 @@ def test_csv_batches_reject_invalid_encoding(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,
@@ -743,7 +743,7 @@ def test_csv_batches_reject_malformed_quoted_record(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,
@@ -809,7 +809,7 @@ def test_reader_and_validator_handle_unexpected_columns_as_warning(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,
@@ -843,7 +843,7 @@ def test_reader_and_validator_detect_missing_required_column(tmp_path):
     )
 
     source_config = {
-        "format": "csv",
+        "supported_formats": "csv",
         "encoding": "utf-8",
         "delimiter": ",",
         "has_header": True,

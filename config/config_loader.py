@@ -5,7 +5,13 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -28,10 +34,15 @@ class ApplicationConfig(StrictConfigModel):
     timezone: str = Field(min_length=1)
 
 
+
 class SourceConfig(StrictConfigModel):
     name: str = Field(min_length=1)
-    format: Literal["csv", "xlsx", "json"]
-    path: str = Field(min_length=1)
+
+    landing_directory: str = Field(min_length=1)
+    file_patterns: list[str] = Field(min_length=1)
+    supported_formats: list[Literal["csv", "xlsx", "json"]] = Field(
+        min_length=1
+    )
 
     encoding: str = "utf-8"
     delimiter: str = ","
@@ -43,6 +54,37 @@ class SourceConfig(StrictConfigModel):
 
     schema_name: str = Field(min_length=1)
     schema_version: int = Field(ge=1)
+
+    @field_validator("file_patterns")
+    @classmethod
+    def validate_file_patterns(cls, patterns: list[str]) -> list[str]:
+        cleaned = [pattern.strip() for pattern in patterns]
+
+        if any(not pattern for pattern in cleaned):
+            raise ValueError("File patterns cannot be empty.")
+
+        if len(cleaned) != len(set(cleaned)):
+            raise ValueError("File patterns must be unique.")
+
+        for pattern in cleaned:
+            if "/" in pattern or "\\" in pattern:
+                raise ValueError(
+                    "File patterns must contain filenames, not directory paths."
+                )
+
+        return cleaned
+
+    @field_validator("supported_formats")
+    @classmethod
+    def validate_supported_formats(
+        cls,
+        formats: list[str],
+    ) -> list[str]:
+        if len(formats) != len(set(formats)):
+            raise ValueError("Supported formats must be unique.")
+
+        return formats
+
 
 
 class IngestionConfig(StrictConfigModel):

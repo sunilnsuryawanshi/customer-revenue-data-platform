@@ -475,15 +475,18 @@ def iter_source_batches(
         raise ValueError("batch_size must be positive.")
 
     file_format = file_path.suffix.lower().lstrip(".")
-    configured_format = _config_value(source_config, "format")
+    supported_formats = _config_value(
+        source_config,
+        "supported_formats",
+    )
 
     if file_format not in {"csv", "xlsx", "json"}:
         raise ValueError(f"Unsupported source format: {file_format}")
 
-    if configured_format != file_format:
+    if file_format not in supported_formats:
         raise ValueError(
-            f"Source format mismatch: expected {configured_format}, "
-            f"received {file_format}."
+            f"Unsupported format for source: {file_format}. "
+            f"Supported formats: {supported_formats}."
         )
 
     if file_format == "csv":

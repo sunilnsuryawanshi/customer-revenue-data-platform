@@ -35,7 +35,18 @@ def test_load_source_config():
         "source",
     )
 
-    assert result.data.format == "csv"
+    assert result.data.name == "telco_customer"
+    assert result.data.landing_directory == "data/incoming"
+    assert result.data.file_patterns == [
+        "*.csv",
+        "*.xlsx",
+        "*.json",
+    ]
+    assert result.data.supported_formats == [
+        "csv",
+        "xlsx",
+        "json",
+    ]
     assert result.data.schema_name == "telco_customer"
 
 
@@ -116,8 +127,8 @@ def test_load_complete_config_bundle():
         overrides=EnvironmentOverrides(),
     )
 
-    assert bundle.config_version == "app-1.source-1.ingestion-1"
-    assert bundle.source_config_ref == "source.yaml:v1"
+    assert bundle.config_version == "app-1.source-2.ingestion-1"
+    assert bundle.source_config_ref == "source.yaml:v2"
     assert len(bundle.config_checksum) == 64
 
 

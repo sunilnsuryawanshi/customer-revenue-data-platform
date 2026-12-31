@@ -2,12 +2,38 @@
 from uuid import UUID
 
 from config.config_loader import load_config_bundle
+from ingestion.source_discovery import SourceDiscovery
 from ingestion.ingestion_service import IngestionService
 from ingestion.retry_manager import RetryManager
 from ingestion.snapshot_recovery import SnapshotRecoveryService
 from ingestion.snapshot_registration import SnapshotRegistrationService
 
+def discover_source_files(
+    manual_file_name: str | None = None,
+) -> list[dict]:
+    """
+    Discover eligible files using the configured source definition.
 
+    Returns filenames for the orchestration layer.
+    """
+
+    config_bundle = load_config_bundle()
+
+    discovery = SourceDiscovery(
+        source_config=config_bundle.source.data,
+        min_file_age_seconds=60,
+    )
+
+    discovered_files = discovery.discover(
+        manual_file_name=manual_file_name,
+    )
+
+    return [
+        {"file_name": source_path.name}
+        for source_path in discovered_files
+    ]
+
+    
 def ingest_file(source_path: Path, worker_id: str) -> dict:
     """
     Register a source file and process its registered ingestion.

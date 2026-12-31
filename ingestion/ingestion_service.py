@@ -358,9 +358,10 @@ class IngestionService:
                 "configuration registered for this ingestion."
             )
 
-        if source_config.format != metadata["file_format"]:
-            raise ValueError("Configured source format does not match the snapshot.")
-
+        if metadata["file_format"] not in source_config.supported_formats:
+            raise ValueError(
+                "Snapshot format is not supported by the configured source."
+            )
         schema_name = metadata["schema_name"]
 
         if not re.fullmatch(r"[A-Za-z0-9_-]+", schema_name):

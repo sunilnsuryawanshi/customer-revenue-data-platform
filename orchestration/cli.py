@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from orchestration.services import (
     dispatch_retries,
+    discover_source_files,
     ingest_file,
     recover_snapshots,
 )
@@ -26,6 +27,17 @@ def build_parser() -> argparse.ArgumentParser:
         "ingest-file",
         help="Register and process a source file.",
     )
+
+    discover_parser = subparsers.add_parser(
+        "discover-files",
+        help="Discover eligible incoming source files.",
+    )
+
+    discover_parser.add_argument(
+        "--file-name",
+        help="Manually select a specific incoming filename.",
+    )
+
     ingest_parser.add_argument(
         "--source-path",
         type=Path,
@@ -61,7 +73,18 @@ def resolve_worker_id(worker_id: str | None) -> str:
     return resolved
 
 
+
 def execute(args: argparse.Namespace) -> dict:
+    if args.command == "discover-files":
+        result = discover_source_files(
+            manual_file_name=args.file_name,
+        )
+
+        return {
+            "operation": args.command,
+            "result": result,
+        }
+
     worker_id = resolve_worker_id(args.worker_id)
 
     if args.command == "ingest-file":
@@ -91,6 +114,7 @@ def execute(args: argparse.Namespace) -> dict:
         "worker_id": worker_id,
         "result": result,
     }
+
 
 
 def main(argv: list[str] | None = None) -> int:

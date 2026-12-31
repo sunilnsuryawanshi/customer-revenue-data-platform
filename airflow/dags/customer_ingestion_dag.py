@@ -20,9 +20,6 @@ INCOMING_DIR = PROJECT_ROOT / "data" / "incoming"
 PROCESSED_DIR = PROJECT_ROOT / "data" / "processed"
 DUPLICATES_DIR = PROCESSED_DIR / "duplicates"
 
-MIN_FILE_AGE_SECONDS = 60
-SUPPORTED_SUFFIXES = {".csv"}
-
 
 def calculate_checksum(file_path: Path) -> str:
     """Calculate the SHA-256 checksum of a file."""
@@ -36,10 +33,83 @@ def calculate_checksum(file_path: Path) -> str:
     return digest.hexdigest()
 
 
+def discover_incoming_files(**context) -> list[dict]:
+    """
+    Discover eligible incoming files through the shared
+    application discovery service.
+
+    Airflow delegates discovery to the application CLI,
+    avoiding duplicated discovery logic.
+    """
+
+    dag_run = context.get("dag_run")
+    run_config = dag_run.conf if dag_run and dag_run.conf else {}
+
+    manual_file_name = run_config.get("file_name")
+
+    command = [
+        str(APP_PYTHON),
+        "-m",
+        "orchestration.cli",
+        "discover-files",
+    ]
+
+    if manual_file_name is not None:
+        command.extend([
+            "--file-name",
+            manual_file_name,
+        ])
+
+    environment = os.environ.copy()
+    environment["PYTHONUNBUFFERED"] = "1"
+
+    completed = subprocess.run(
+        command,
+        cwd=PROJECT_ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    if completed.returncode != 0:
+        raise AirflowException(
+            "Source discovery CLI failed. "
+            f"Exit code: {completed.returncode}. "
+            f"Error: {completed.stderr[-4000:]}"
+        )
+
+    try:
+        output = json.loads(completed.stdout.strip())
+    except json.JSONDecodeError as exc:
+        raise AirflowException(
+            "Source discovery CLI did not return valid JSON. "
+            f"Output: {completed.stdout[-2000:]}"
+        ) from exc
+
+    if output.get("operation") != "discover-files":
+        raise AirflowException(
+            "Unexpected operation returned by discovery CLI."
+        )
+
+    discovered_files = output.get("result")
+
+    if not isinstance(discovered_files, list):
+        raise AirflowException(
+            "Discovery CLI returned an invalid file list."
+        )
+
+    return discovered_files
+
 def validate_incoming_file(file_name: str) -> Path:
     """Resolve a filename and ensure it belongs to incoming."""
 
-    if not file_name or Path(file_name).name != file_name:
+    if (
+        not file_name
+        or Path(file_name).name != file_name
+        or "/" in file_name
+        or "\\" in file_name
+    ):
         raise AirflowException("Invalid incoming filename.")
 
     incoming_root = INCOMING_DIR.resolve()
@@ -55,62 +125,7 @@ def validate_incoming_file(file_name: str) -> Path:
     if not source_path.is_file():
         raise AirflowException("Source path is not a regular file.")
 
-    if source_path.suffix.lower() not in SUPPORTED_SUFFIXES:
-        raise AirflowException(
-            f"Unsupported source format: {source_path.suffix}"
-        )
-
     return source_path
-
-
-def discover_incoming_files(**context) -> list[dict]:
-    """
-    Discover eligible incoming files.
-
-    Scheduled runs ignore files modified within the stability window.
-    Manual runs can specify a completed filename using dag_run.conf.
-    """
-
-    INCOMING_DIR.mkdir(parents=True, exist_ok=True)
-
-    dag_run = context.get("dag_run")
-    run_config = dag_run.conf if dag_run and dag_run.conf else {}
-
-    manual_file_name = run_config.get("file_name")
-
-    if manual_file_name is not None:
-        validate_incoming_file(manual_file_name)
-
-        return [{"file_name": manual_file_name}]
-
-    current_time = datetime.now(timezone.utc).timestamp()
-    discovered = []
-
-    for source_path in sorted(INCOMING_DIR.iterdir()):
-        if source_path.name.startswith("."):
-            continue
-
-        if not source_path.is_file():
-            continue
-
-        if source_path.suffix.lower() not in SUPPORTED_SUFFIXES:
-            continue
-
-        try:
-            file_age = current_time - source_path.stat().st_mtime
-        except FileNotFoundError:
-            # Another process may have moved the file.
-            continue
-
-        if file_age < MIN_FILE_AGE_SECONDS:
-            continue
-
-        discovered.append({
-            "file_name": source_path.name,
-        })
-
-    return discovered
-
 
 def archive_file(
     source_path: Path,

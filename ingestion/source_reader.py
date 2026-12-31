@@ -8,6 +8,7 @@ from zipfile import BadZipFile
 
 import pandas as pd
 from openpyxl import load_workbook
+from ingestion.contracts.source import SourceBatch
 
 
 @dataclass
@@ -20,20 +21,6 @@ class SourceFile:
     checksum: str
     row_count: int
     column_count: int
-
-
-@dataclass(frozen=True, slots=True)
-class SourceBatch:
-    """A batch of records with their original source locations."""
-
-    data: pd.DataFrame
-    records: list[dict]
-    source_row_numbers: list[int]
-    source_locations: list[dict]
-
-    @property
-    def row_count(self) -> int:
-        return len(self.records)
 
 
 def calculate_checksum(file_path: Path) -> str:

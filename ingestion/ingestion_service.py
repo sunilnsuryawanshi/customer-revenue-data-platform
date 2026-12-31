@@ -21,7 +21,9 @@ from config.database import engine as default_engine
 from config.schema_loader import load_schema
 from ingestion.retry_manager import RetryManager
 from ingestion.snapshot_manager import SnapshotStorage
-from ingestion.source_reader import calculate_checksum, iter_source_batches
+from ingestion.adapters import FileSourceAdapter
+from ingestion.contracts import SourceAdapter
+from ingestion.source_reader import calculate_checksum
 from validation.models import ValidationIssue
 from validation.validator import validate_dataframe
 
@@ -442,10 +444,7 @@ class IngestionService:
     def _build_duplicate_customer_index(
         self,
         connection,
-        source_path: Path,
-        source_config,
-        schema: dict,
-        batch_size: int,
+        source_adapter: SourceAdapter,
     ) -> set[str]:
         """Find customer IDs occurring more than once across the source."""
 
@@ -470,12 +469,7 @@ class IngestionService:
                     ingestion_customer_id_counts.occurrence_count + 1
         """)
 
-        for batch in iter_source_batches(
-            file_path=source_path,
-            source_config=source_config,
-            schema=schema,
-            batch_size=batch_size,
-        ):
+        for batch in source_adapter.iter_batches():
             customer_ids = [
                 {"customer_id": customer_id}
                 for record in batch.records
@@ -492,10 +486,10 @@ class IngestionService:
         duplicate_ids = (
             connection.execute(
                 text("""
-                SELECT customer_id
-                FROM pg_temp.ingestion_customer_id_counts
-                WHERE occurrence_count > 1
-            """)
+                    SELECT customer_id
+                    FROM pg_temp.ingestion_customer_id_counts
+                    WHERE occurrence_count > 1
+                """)
             )
             .scalars()
             .all()
@@ -645,6 +639,14 @@ class IngestionService:
                 metadata,
             )
 
+            # Adapt the file source to the common ingestion contract.
+            source_adapter = FileSourceAdapter(
+                file_path=source_path,
+                source_config=source_config,
+                schema=schema,
+                batch_size=bundle.ingestion.data.batch_size,
+            )
+
             with self.engine.begin() as connection:
                 # Verify worker ownership before starting the load.
                 lease = (
@@ -684,19 +686,11 @@ class IngestionService:
                 # across the complete source snapshot.
                 duplicate_customer_ids = self._build_duplicate_customer_index(
                     connection=connection,
-                    source_path=source_path,
-                    source_config=source_config,
-                    schema=schema,
-                    batch_size=bundle.ingestion.data.batch_size,
+                    source_adapter=source_adapter,
                 )
 
                 # Second pass: validate and load records in batches.
-                for batch in iter_source_batches(
-                    file_path=source_path,
-                    source_config=source_config,
-                    schema=schema,
-                    batch_size=bundle.ingestion.data.batch_size,
-                ):
+                for batch in source_adapter.iter_batches():
                     raw_rows, quarantine_rows, batch_count = self._prepare_batch(
                         batch=batch,
                         schema=schema,

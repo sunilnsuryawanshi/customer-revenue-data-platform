@@ -303,7 +303,130 @@ def test_expired_lease_cannot_record_failure(
     assert attempt["status"] == "running"
     assert attempt["next_retry_at"] is None
 
+def test_retry_chain_preserves_parent_snapshot_and_limit(
+    registered_ingestion,
+    config_bundle,
+    retry_manager,
+):
+    registration, original_worker, _ = registered_ingestion()
 
+    original_id = UUID(str(registration.ingestion_id))
+    original = read_ingestion(original_id)
+
+    with engine.connect() as connection:
+        original_snapshot_id = connection.execute(
+            text("""
+                SELECT snapshot_id
+                FROM audit.ingestion_snapshot_usage
+                WHERE ingestion_id = :ingestion_id
+            """),
+            {"ingestion_id": original_id},
+        ).scalar_one()
+
+    attempts = [
+        {
+            "ingestion_id": original_id,
+            "worker_id": original_worker,
+            "lease_generation": 1,
+            "attempt_number": 1,
+        }
+    ]
+
+    for expected_attempt_number in range(1, 5):
+        current = attempts[-1]
+
+        recorded = retry_manager.record_failure(
+            ingestion_id=current["ingestion_id"],
+            worker_id=current["worker_id"],
+            lease_generation=current["lease_generation"],
+            rows_read=10,
+            exc=TimeoutError("Simulated transient failure"),
+            config_bundle=config_bundle,
+        )
+
+        assert recorded is True
+
+        failed_attempt = read_ingestion(current["ingestion_id"])
+
+        assert failed_attempt["status"] == "failed"
+
+        if expected_attempt_number == 4:
+            assert failed_attempt["next_retry_at"] is None
+            break
+
+        assert failed_attempt["next_retry_at"] is not None
+
+        mark_attempt_due_for_retry(current["ingestion_id"])
+
+        dispatches = retry_manager.create_due_retries(
+            worker_id=f"retry-chain-worker-{expected_attempt_number}",
+            config_bundle=config_bundle,
+        )
+
+        assert len(dispatches) == 1
+
+        dispatch = dispatches[0]
+
+        assert dispatch.retry_of_ingestion_id == current["ingestion_id"]
+        assert dispatch.attempt_number == expected_attempt_number + 1
+        assert dispatch.correlation_id == original["correlation_id"]
+        assert dispatch.snapshot_id == original_snapshot_id
+        assert dispatch.status == "running"
+
+        attempts.append(
+            {
+                "ingestion_id": dispatch.ingestion_id,
+                "worker_id": dispatch.worker_id,
+                "lease_generation": dispatch.lease_generation,
+                "attempt_number": dispatch.attempt_number,
+            }
+        )
+
+    assert len(attempts) == 4
+
+    with engine.connect() as connection:
+        rows = (
+            connection.execute(
+                text("""
+                    SELECT
+                        r.ingestion_id,
+                        r.retry_of_ingestion_id,
+                        r.correlation_id,
+                        r.attempt_number,
+                        u.snapshot_id
+                    FROM audit.ingestion_runs AS r
+                    JOIN audit.ingestion_snapshot_usage AS u
+                      ON u.ingestion_id = r.ingestion_id
+                    WHERE r.correlation_id = :correlation_id
+                    ORDER BY r.attempt_number
+                """),
+                {"correlation_id": original["correlation_id"]},
+            )
+            .mappings()
+            .all()
+        )
+
+    assert len(rows) == 4
+
+    for index, row in enumerate(rows):
+        assert row["attempt_number"] == index + 1
+        assert row["snapshot_id"] == original_snapshot_id
+
+        if index == 0:
+            assert row["retry_of_ingestion_id"] is None
+        else:
+            assert row["retry_of_ingestion_id"] == rows[index - 1][
+                "ingestion_id"
+            ]
+
+    fifth_attempt_dispatches = retry_manager.create_due_retries(
+        worker_id="retry-limit-verification-worker",
+        config_bundle=config_bundle,
+    )
+
+    assert fifth_attempt_dispatches == []
+
+    
 def test_due_retry_creates_new_attempt_with_same_snapshot(
     registered_ingestion,
     config_bundle,

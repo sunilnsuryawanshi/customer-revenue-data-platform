@@ -7,7 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.exc import OperationalError
 
 from config.config_loader import load_config_bundle
 from config.database import engine
@@ -404,3 +405,110 @@ def test_exhausted_expired_recovery_closes_abandoned_running_log(
     assert logs[0]["status"] == "skipped"
     assert logs[0]["completed_at"] is not None
     assert logs[0]["error_message"]
+
+
+def test_database_failure_after_reconciliation_is_recoverable(
+    tmp_path,
+    snapshot_factory,
+):
+    case = snapshot_factory(tmp_path)
+    snapshot = case["snapshot"]
+    storage = case["storage"]
+
+    service = make_service(storage)
+
+    # First worker claims the snapshot.
+    claims = service._claim_batch("first-recovery-worker")
+    assert len(claims) == 1
+
+    first_claim = claims[0]
+
+    # Inject a database failure during the publication transaction.
+    def fail_before_available_update(
+        connection,
+        cursor,
+        statement,
+        parameters,
+        context,
+        executemany,
+    ):
+        normalized = statement.lower()
+
+        if (
+            "update audit.ingestion_snapshots" in normalized
+            and "status = 'available'" in normalized
+        ):
+            raise OperationalError(
+                statement,
+                parameters,
+                Exception("simulated database failure"),
+            )
+
+    event.listen(
+        engine,
+        "before_cursor_execute",
+        fail_before_available_update,
+    )
+
+    try:
+        with pytest.raises(OperationalError):
+            service._process_claim(first_claim)
+    finally:
+        event.remove(
+            engine,
+            "before_cursor_execute",
+            fail_before_available_update,
+        )
+
+    # Filesystem reconciliation succeeded before database publication failed.
+    assert snapshot.storage_path.is_file()
+    assert not snapshot.staging_path.exists()
+
+    # The database transaction must have rolled back.
+    state, logs = read_state(snapshot.snapshot_id)
+
+    assert state["status"] == "registration_pending"
+    assert state["recovery_attempts"] == 1
+    assert state["recovery_worker_id"] == "first-recovery-worker"
+    assert len(logs) == 1
+    assert logs[0]["status"] == "running"
+
+    # Simulate expiry of the first worker's recovery lease.
+    with engine.begin() as connection:
+        connection.execute(
+            text("""
+                UPDATE audit.ingestion_snapshots
+                SET recovery_lease_expires_at =
+                    clock_timestamp() - INTERVAL '1 second'
+                WHERE snapshot_id = :snapshot_id
+            """),
+            {"snapshot_id": snapshot.snapshot_id},
+        )
+
+    # A replacement worker takes over.
+    replacement_claims = service._claim_batch(
+        "replacement-recovery-worker"
+    )
+
+    assert len(replacement_claims) == 1
+
+    replacement_claim = replacement_claims[0]
+
+    assert replacement_claim.attempt_number == 2
+    assert replacement_claim.lease_generation == 2
+
+    # Existing permanent file is verified and recovery completes.
+    assert service._process_claim(replacement_claim) == "succeeded"
+
+    state, logs = read_state(snapshot.snapshot_id)
+
+    assert state["status"] == "available"
+    assert state["recovery_attempts"] == 2
+    assert state["recovery_worker_id"] is None
+    assert state["recovery_lease_expires_at"] is None
+
+    assert snapshot.storage_path.is_file()
+    assert [log["status"] for log in logs] == [
+        "skipped",
+        "succeeded",
+    ]

@@ -1,3 +1,4 @@
+import logging
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,6 +9,9 @@ from sqlalchemy.engine import Engine
 from config.config_loader import load_config_bundle
 from config.database import engine as default_engine
 from ingestion.snapshot_manager import PreparedSnapshot, SnapshotStorage
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,13 +104,33 @@ class SnapshotRecoveryService:
             else:
                 skipped += 1
 
-        return RecoveryBatchResult(
+        result = RecoveryBatchResult(
             claimed=len(claims),
             succeeded=succeeded,
             failed=failed,
             skipped=skipped,
             manual_intervention_required=manual_required,
         )
+
+        log_method = (
+            logger.warning
+            if result.failed or result.manual_intervention_required
+            else logger.info
+        )
+
+        log_method(
+            "Snapshot recovery batch completed | worker_id=%s | "
+            "claimed=%s | succeeded=%s | failed=%s | skipped=%s | "
+            "manual_intervention_required=%s",
+            worker_id,
+            result.claimed,
+            result.succeeded,
+            result.failed,
+            result.skipped,
+            result.manual_intervention_required,
+        )
+
+        return result
 
     def _claim_batch(self, worker_id: str) -> list[RecoveryClaim]:
         """Claim eligible snapshots and create immutable attempt records."""

@@ -1,3 +1,4 @@
+import logging
 import random
 import re
 from dataclasses import dataclass
@@ -16,6 +17,9 @@ from sqlalchemy.exc import (
 )
 
 from config.database import engine as default_engine
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,6 +297,18 @@ class RetryManager:
                 raise RuntimeError(
                     "Could not revoke the failed ingestion's worker lease."
                 )
+
+        logger.error(
+            "Ingestion failure recorded | ingestion_id=%s | "
+            "worker_id=%s | error_code=%s | retryable=%s | "
+            "retry_delay_seconds=%s | rows_read=%s",
+            ingestion_id,
+            worker_id,
+            error_code,
+            retryable,
+            retry_delay,
+            rows_read,
+        )
 
         return True
 
@@ -613,6 +629,29 @@ class RetryManager:
                         worker_id=dispatch_worker_id,
                         lease_generation=lease_generation,
                     )
+                )
+
+        for dispatch in dispatches:
+            if dispatch.status == "running":
+                logger.info(
+                    "Retry attempt created | ingestion_id=%s | "
+                    "retry_of_ingestion_id=%s | attempt_number=%s | "
+                    "correlation_id=%s | worker_id=%s",
+                    dispatch.ingestion_id,
+                    dispatch.retry_of_ingestion_id,
+                    dispatch.attempt_number,
+                    dispatch.correlation_id,
+                    dispatch.worker_id,
+                )
+            else:
+                logger.warning(
+                    "Retry attempt skipped | ingestion_id=%s | "
+                    "retry_of_ingestion_id=%s | attempt_number=%s | "
+                    "correlation_id=%s",
+                    dispatch.ingestion_id,
+                    dispatch.retry_of_ingestion_id,
+                    dispatch.attempt_number,
+                    dispatch.correlation_id,
                 )
 
         return dispatches

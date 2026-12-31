@@ -1,6 +1,8 @@
 import json
+import logging
 import math
 import re
+
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time
@@ -22,6 +24,8 @@ from ingestion.snapshot_manager import SnapshotStorage
 from ingestion.source_reader import calculate_checksum, iter_source_batches
 from validation.models import ValidationIssue
 from validation.validator import validate_dataframe
+
+logger = logging.getLogger(__name__)
 
 RAW_COLUMNS = (
     "customerID",
@@ -617,6 +621,14 @@ class IngestionService:
         rows_rejected = 0
         bundle = None
 
+        logger.info(
+            "Ingestion started | ingestion_id=%s | worker_id=%s | "
+            "lease_generation=%s",
+            ingestion_id,
+            worker_id,
+            lease_generation,
+        )
+
         try:
             bundle = load_config_bundle()
 
@@ -737,7 +749,7 @@ class IngestionService:
                     rows_rejected=rows_rejected,
                 )
 
-            return IngestionResult(
+            result = IngestionResult(
                 ingestion_id=ingestion_id,
                 status="succeeded",
                 rows_read=rows_read,
@@ -745,11 +757,41 @@ class IngestionService:
                 rows_rejected=rows_rejected,
             )
 
-        except LeaseLostError:
+            logger.info(
+                "Ingestion completed | ingestion_id=%s | status=%s | "
+                "rows_read=%s | rows_inserted=%s | rows_rejected=%s",
+                ingestion_id,
+                result.status,
+                rows_read,
+                rows_inserted,
+                rows_rejected,
+            )
+
+            return result
+
+        except LeaseLostError as exc:
+            logger.warning(
+                "Ingestion lease lost | ingestion_id=%s | worker_id=%s | "
+                "lease_generation=%s | error=%s",
+                ingestion_id,
+                worker_id,
+                lease_generation,
+                exc,
+            )
+
             # A stale worker must never change audit state.
             raise
 
         except Exception as exc:
+            logger.exception(
+                "Ingestion failed | ingestion_id=%s | worker_id=%s | "
+                "lease_generation=%s | rows_read=%s",
+                ingestion_id,
+                worker_id,
+                lease_generation,
+                rows_read,
+            )
+
             # The main load transaction has rolled back before this point.
             # RetryManager owns failure classification, retry scheduling,
             # audit persistence and lease revocation.

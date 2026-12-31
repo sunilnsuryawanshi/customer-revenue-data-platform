@@ -1,4 +1,4 @@
-﻿import argparse
+import argparse
 import json
 import sys
 from dataclasses import asdict
@@ -11,6 +11,8 @@ from orchestration.services import (
     ingest_file,
     recover_snapshots,
 )
+
+from observability.logging_config import configure_logging
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -118,6 +120,8 @@ def execute(args: argparse.Namespace) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_logging()
+
     parser = build_parser()
     args = parser.parse_args(argv)
 

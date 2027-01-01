@@ -2,8 +2,6 @@ import json
 import logging
 import math
 import re
-
-from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -19,121 +17,16 @@ from sqlalchemy.exc import SQLAlchemyError
 from config.config_loader import BASE_DIR, load_config_bundle
 from config.database import engine as default_engine
 from config.schema_loader import load_schema
+from ingestion.adapters import FileSourceAdapter
 from ingestion.retry_manager import RetryManager
 from ingestion.snapshot_manager import SnapshotStorage
-from ingestion.adapters import FileSourceAdapter
-from ingestion.contracts import SourceAdapter
 from ingestion.source_reader import calculate_checksum
-from validation.models import ValidationIssue
-from validation.validator import validate_dataframe
 
 logger = logging.getLogger(__name__)
-
-RAW_COLUMNS = (
-    "customerID",
-    "gender",
-    "SeniorCitizen",
-    "Partner",
-    "Dependents",
-    "tenure",
-    "PhoneService",
-    "MultipleLines",
-    "InternetService",
-    "OnlineSecurity",
-    "OnlineBackup",
-    "DeviceProtection",
-    "TechSupport",
-    "StreamingTV",
-    "StreamingMovies",
-    "Contract",
-    "PaperlessBilling",
-    "PaymentMethod",
-    "MonthlyCharges",
-    "TotalCharges",
-    "Churn",
-)
-
-
-RAW_INSERT_SQL = """
-    INSERT INTO raw.customers (
-        ingestion_id,
-        "customerID",
-        "gender",
-        "SeniorCitizen",
-        "Partner",
-        "Dependents",
-        "tenure",
-        "PhoneService",
-        "MultipleLines",
-        "InternetService",
-        "OnlineSecurity",
-        "OnlineBackup",
-        "DeviceProtection",
-        "TechSupport",
-        "StreamingTV",
-        "StreamingMovies",
-        "Contract",
-        "PaperlessBilling",
-        "PaymentMethod",
-        "MonthlyCharges",
-        "TotalCharges",
-        "Churn"
-    )
-    VALUES (
-        :ingestion_id,
-        :customerID,
-        :gender,
-        :SeniorCitizen,
-        :Partner,
-        :Dependents,
-        :tenure,
-        :PhoneService,
-        :MultipleLines,
-        :InternetService,
-        :OnlineSecurity,
-        :OnlineBackup,
-        :DeviceProtection,
-        :TechSupport,
-        :StreamingTV,
-        :StreamingMovies,
-        :Contract,
-        :PaperlessBilling,
-        :PaymentMethod,
-        :MonthlyCharges,
-        :TotalCharges,
-        :Churn
-    )
-"""
-
-
-QUARANTINE_INSERT_SQL = """
-    INSERT INTO audit.quarantined_records (
-        ingestion_id,
-        source_row_number,
-        schema_name,
-        schema_version,
-        raw_record,
-        validation_issues,
-        source_location
-    )
-    VALUES (
-        :ingestion_id,
-        :source_row_number,
-        :schema_name,
-        :schema_version,
-        CAST(:raw_record AS JSONB),
-        CAST(:validation_issues AS JSONB),
-        CAST(:source_location AS JSONB)
-    )
-"""
 
 
 class LeaseLostError(RuntimeError):
     """Raised when a worker no longer owns its ingestion lease."""
-
-
-class DataQualityError(RuntimeError):
-    """Raised when rejected records are not allowed by configuration."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,11 +39,10 @@ class IngestionResult:
 
 
 class IngestionService:
-    """
-    Execute a complete snapshot-to-PostgreSQL ingestion.
+    """Extract immutable source snapshots and persist records in Bronze.
 
-    Raw records, quarantine records and successful audit finalization
-    are committed in one database transaction.
+    Bronze persistence and successful ingestion audit finalization are
+    committed atomically. Business validation is performed downstream.
     """
 
     def __init__(
@@ -169,7 +61,6 @@ class IngestionService:
         self.retry_manager = retry_manager or RetryManager(
             database_engine=database_engine,
             lease_duration_seconds=lease_duration_seconds,
-            permanent_exceptions=(DataQualityError,),
         )
 
     @staticmethod
@@ -217,34 +108,6 @@ class IngestionService:
             separators=(",", ":"),
         )
 
-    @staticmethod
-    def _raw_value(value: Any) -> str | None:
-        """Preserve source values as text for the raw layer."""
-
-        if value is None:
-            return None
-
-        if isinstance(value, (dict, list, tuple)):
-            return json.dumps(value, ensure_ascii=False)
-
-        try:
-            if pd.isna(value):
-                return None
-        except (TypeError, ValueError):
-            pass
-
-        return str(value)
-
-    @staticmethod
-    def _issue_payload(issue: ValidationIssue) -> dict:
-        return {
-            "column_name": issue.column_name,
-            "rule": issue.rule,
-            "severity": issue.severity,
-            "message": issue.message,
-            "value": IngestionService._json_safe(issue.value),
-        }
-
     def _load_context(
         self,
         ingestion_id: UUID,
@@ -265,15 +128,12 @@ class IngestionService:
                             r.config_checksum,
                             r.schema_name,
                             r.schema_version,
-                            r.attempt_number,
-
                             l.worker_id AS lease_worker_id,
                             l.lease_generation,
                             l.status AS lease_status,
                             l.lease_expires_at > clock_timestamp()
                                 AS lease_valid,
 
-                            s.snapshot_id,
                             s.status AS snapshot_status,
                             s.storage_path,
                             s.file_format,
@@ -368,6 +228,7 @@ class IngestionService:
             raise ValueError(
                 "Snapshot format is not supported by the configured source."
             )
+
         schema_name = metadata["schema_name"]
 
         if not re.fullmatch(r"[A-Za-z0-9_-]+", schema_name):
@@ -440,62 +301,6 @@ class IngestionService:
                     "worker_id": worker_id,
                 },
             )
-
-    def _build_duplicate_customer_index(
-        self,
-        connection,
-        source_adapter: SourceAdapter,
-    ) -> set[str]:
-        """Find customer IDs occurring more than once across the source."""
-
-        connection.execute(
-            text("""
-                CREATE TEMPORARY TABLE ingestion_customer_id_counts (
-                    customer_id TEXT PRIMARY KEY,
-                    occurrence_count BIGINT NOT NULL
-                ) ON COMMIT DROP
-            """)
-        )
-
-        insert_sql = text("""
-            INSERT INTO pg_temp.ingestion_customer_id_counts (
-                customer_id,
-                occurrence_count
-            )
-            VALUES (:customer_id, 1)
-            ON CONFLICT (customer_id)
-            DO UPDATE SET
-                occurrence_count =
-                    ingestion_customer_id_counts.occurrence_count + 1
-        """)
-
-        for batch in source_adapter.iter_batches():
-            customer_ids = [
-                {"customer_id": customer_id}
-                for record in batch.records
-                if isinstance(
-                    customer_id := record.get("customerID"),
-                    str,
-                )
-                and customer_id.strip()
-            ]
-
-            if customer_ids:
-                connection.execute(insert_sql, customer_ids)
-
-        duplicate_ids = (
-            connection.execute(
-                text("""
-                    SELECT customer_id
-                    FROM pg_temp.ingestion_customer_id_counts
-                    WHERE occurrence_count > 1
-                """)
-            )
-            .scalars()
-            .all()
-        )
-
-        return set(duplicate_ids)
 
     def _finalize_success(
         self,
@@ -599,7 +404,7 @@ class IngestionService:
         worker_id: str,
         lease_generation: int = 1,
     ) -> IngestionResult:
-        """Process one registered and available source snapshot."""
+        """Extract source records and persist them in the Bronze layer."""
 
         if not worker_id or not worker_id.strip():
             raise ValueError("worker_id cannot be empty.")
@@ -639,7 +444,6 @@ class IngestionService:
                 metadata,
             )
 
-            # Adapt the file source to the common ingestion contract.
             source_adapter = FileSourceAdapter(
                 file_path=source_path,
                 source_config=source_config,
@@ -648,7 +452,6 @@ class IngestionService:
             )
 
             with self.engine.begin() as connection:
-                # Verify worker ownership before starting the load.
                 lease = (
                     connection.execute(
                         text("""
@@ -682,57 +485,52 @@ class IngestionService:
                         "Worker does not own a valid lease at load start."
                     )
 
-                # First pass: identify every duplicate customer ID
-                # across the complete source snapshot.
-                duplicate_customer_ids = self._build_duplicate_customer_index(
-                    connection=connection,
-                    source_adapter=source_adapter,
-                )
-
-                # Second pass: validate and load records in batches.
+                # Persist every successfully extracted source record in Bronze.
+                # Business validation is performed downstream.
                 for batch in source_adapter.iter_batches():
-                    raw_rows, quarantine_rows, batch_count = self._prepare_batch(
-                        batch=batch,
-                        schema=schema,
-                        ingestion_id=ingestion_id,
-                        schema_name=metadata["schema_name"],
-                        schema_version=str(metadata["schema_version"]),
-                        duplicate_customer_ids=duplicate_customer_ids,
-                    )
+                    bronze_rows = [
+                        {
+                            "ingestion_id": ingestion_id,
+                            "source_record_number": source_record_number,
+                            "raw_data": self._json_dumps(record),
+                        }
+                        for record, source_record_number in zip(
+                            batch.records,
+                            batch.source_row_numbers,
+                            strict=True,
+                        )
+                    ]
 
-                    if raw_rows:
+                    if bronze_rows:
                         connection.execute(
-                            text(RAW_INSERT_SQL),
-                            raw_rows,
+                            text("""
+                                INSERT INTO bronze.source_records (
+                                    ingestion_id,
+                                    source_record_number,
+                                    raw_data
+                                )
+                                VALUES (
+                                    :ingestion_id,
+                                    :source_record_number,
+                                    CAST(:raw_data AS JSONB)
+                                )
+                            """),
+                            bronze_rows,
                         )
 
-                    if quarantine_rows:
-                        connection.execute(
-                            text(QUARANTINE_INSERT_SQL),
-                            quarantine_rows,
-                        )
+                    rows_read += len(batch.records)
+                    rows_inserted += len(bronze_rows)
 
-                    rows_read += batch_count
-                    rows_inserted += len(raw_rows)
-                    rows_rejected += len(quarantine_rows)
-
-                    # Renew the lease through an independent connection.
                     self._renew_lease(
                         ingestion_id,
                         worker_id,
                         lease_generation,
                     )
 
-                if (
-                    not bundle.ingestion.data.allow_partial_success
-                    and rows_rejected > 0
-                ):
-                    raise DataQualityError(
-                        f"Ingestion rejected {rows_rejected} records. "
-                        "Partial success is disabled."
-                    )
+                # Quality rejections are tracked by the downstream quality stage.
+                rows_rejected = 0
 
-                # Commit data and successful audit finalization atomically.
+                # Commit Bronze data and successful audit finalization atomically.
                 self._finalize_success(
                     connection=connection,
                     ingestion_id=ingestion_id,
@@ -804,92 +602,3 @@ class IngestionService:
                 pass
 
             raise
-
-    def _prepare_batch(
-        self,
-        batch,
-        schema: dict,
-        ingestion_id: UUID,
-        schema_name: str,
-        schema_version: str,
-        duplicate_customer_ids: set[str],
-    ) -> tuple[list[dict], list[dict], int]:
-        """Validate a batch and prepare raw and quarantine parameters."""
-
-        validation = validate_dataframe(batch.data, schema)
-
-        row_issues = defaultdict(list)
-
-        for issue in validation.issues:
-            if issue.row_index is not None:
-                row_issues[issue.row_index].append(self._issue_payload(issue))
-
-        rejected_indexes = set(validation.rejected_row_indexes)
-
-        # Reject every occurrence of IDs duplicated anywhere in the source.
-        for record, row_number in zip(
-            batch.records,
-            batch.source_row_numbers,
-            strict=True,
-        ):
-            customer_id = record.get("customerID")
-
-            if (
-                not isinstance(customer_id, str)
-                or customer_id not in duplicate_customer_ids
-            ):
-                continue
-
-            rejected_indexes.add(row_number)
-
-            has_unique_issue = any(
-                issue["column_name"] == "customerID" and issue["rule"] == "unique"
-                for issue in row_issues[row_number]
-            )
-
-            if not has_unique_issue:
-                row_issues[row_number].append(
-                    {
-                        "column_name": "customerID",
-                        "rule": "unique",
-                        "severity": "ERROR",
-                        "message": (
-                            "Duplicate customerID found across "
-                            "the complete ingestion source."
-                        ),
-                        "value": customer_id,
-                    }
-                )
-
-        raw_rows = []
-        quarantine_rows = []
-
-        for record, row_number, location in zip(
-            batch.records,
-            batch.source_row_numbers,
-            batch.source_locations,
-            strict=True,
-        ):
-            if row_number in rejected_indexes:
-                quarantine_rows.append(
-                    {
-                        "ingestion_id": ingestion_id,
-                        "source_row_number": row_number,
-                        "schema_name": schema_name,
-                        "schema_version": schema_version,
-                        "raw_record": self._json_dumps(record),
-                        "validation_issues": self._json_dumps(row_issues[row_number]),
-                        "source_location": self._json_dumps(location),
-                    }
-                )
-            else:
-                raw_row = {
-                    "ingestion_id": ingestion_id,
-                }
-
-                for column in RAW_COLUMNS:
-                    raw_row[column] = self._raw_value(record.get(column))
-
-                raw_rows.append(raw_row)
-
-        return raw_rows, quarantine_rows, len(batch.records)

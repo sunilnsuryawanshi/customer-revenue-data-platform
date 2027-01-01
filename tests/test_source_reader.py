@@ -6,13 +6,12 @@ import pandas as pd
 import pytest
 
 from config.schema_loader import load_schema
-from ingestion.source_reader import iter_source_batches
-from validation.validator import validate_dataframe
-
 from ingestion.source_reader import (
     calculate_checksum,
+    iter_source_batches,
     read_source_file,
 )
+from validation.validator import validate_dataframe
 
 
 def test_read_csv(tmp_path):
@@ -866,3 +865,66 @@ def test_reader_and_validator_detect_missing_required_column(tmp_path):
     assert len(missing_issues) == 1
     assert missing_issues[0].severity == "ERROR"
     assert result.rejected_row_indexes == [2]
+
+
+def test_repeated_source_iteration_preserves_records_and_positions(tmp_path):
+    file_path = tmp_path / "customers.csv"
+    file_path.write_text(
+        "customerID,gender,tenure\n"
+        "TEST-001,Male,12\n"
+        "TEST-002,Female,24\n"
+        "TEST-003,Male,36\n",
+        encoding="utf-8",
+    )
+
+    source_config = {
+        "supported_formats": "csv",
+        "encoding": "utf-8",
+        "delimiter": ",",
+        "has_header": True,
+        "header_row": 1,
+    }
+
+    schema = {
+        "dataset": {"name": "customers", "version": 1},
+        "columns": [
+            {"name": "customerID", "type": "string", "required": True},
+            {"name": "gender", "type": "string", "required": True},
+            {"name": "tenure", "type": "integer", "required": True},
+        ],
+        "constraints": [],
+    }
+
+    first_iteration = list(
+        iter_source_batches(file_path, source_config, schema, 2)
+    )
+    second_iteration = list(
+        iter_source_batches(file_path, source_config, schema, 2)
+    )
+
+    first_records = [
+        record
+        for batch in first_iteration
+        for record in batch.records
+    ]
+    second_records = [
+        record
+        for batch in second_iteration
+        for record in batch.records
+    ]
+
+    first_positions = [
+        position
+        for batch in first_iteration
+        for position in batch.source_row_numbers
+    ]
+    second_positions = [
+        position
+        for batch in second_iteration
+        for position in batch.source_row_numbers
+    ]
+
+    assert first_records == second_records
+    assert first_positions == second_positions == [2, 3, 4]
+    assert [batch.row_count for batch in first_iteration] == [2, 1]
+    assert [batch.row_count for batch in second_iteration] == [2, 1]

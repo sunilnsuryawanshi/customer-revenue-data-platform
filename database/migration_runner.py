@@ -584,7 +584,11 @@ def bootstrap_migration_history() -> None:
                     'raw',
                     'staging',
                     'marts',
-                    'audit'
+                    'audit',
+                    'bronze',
+                    'quality',
+                    'silver',
+                    'gold'
                 )
                 AND c.relkind IN (
                     'r', 'p', 'v', 'm', 'f', 'S'

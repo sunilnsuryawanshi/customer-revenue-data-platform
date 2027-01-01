@@ -8,9 +8,9 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
+from config.config_loader import load_config_bundle
 from config.database import engine
 from ingestion.ingestion_service import (
-    DataQualityError,
     IngestionService,
     LeaseLostError,
 )
@@ -72,19 +72,26 @@ def write_source_file(
 
 @pytest.fixture
 def ingestion_factory(tmp_path: Path):
-    """
-    Register real snapshots and clean up their database records afterward.
-    """
+    """Register real snapshots and clean up their database records afterward."""
 
     created: list[dict] = []
 
     def register(records: list[dict[str, str]]) -> dict:
         test_id = uuid.uuid4()
+
+        unique_records = [
+            {
+                **record,
+                "customerID": f"{record['customerID']}-{test_id.hex[:12]}",
+            }
+            for record in records
+        ]
+
         source_path = tmp_path / f"customers-{test_id.hex}.csv"
         storage = SnapshotStorage(tmp_path / f"snapshots-{test_id.hex}")
         worker_id = f"ingestion-test-{test_id.hex[:12]}"
 
-        write_source_file(source_path, records)
+        write_source_file(source_path, unique_records)
 
         registration = SnapshotRegistrationService(
             storage=storage,
@@ -105,6 +112,7 @@ def ingestion_factory(tmp_path: Path):
             "storage": storage,
             "worker_id": worker_id,
             "source_path": source_path,
+            "related_ingestion_ids": [result.ingestion_id],
         }
 
         created.append(case)
@@ -113,41 +121,43 @@ def ingestion_factory(tmp_path: Path):
     yield register
 
     for case in reversed(created):
-        ingestion_id = case["ingestion_id"]
         snapshot_id = case["snapshot_id"]
 
         with engine.begin() as connection:
-            connection.execute(
-                text("""
-                    DELETE FROM raw.customers
-                    WHERE ingestion_id = :ingestion_id
-                """),
-                {"ingestion_id": ingestion_id},
-            )
+            # Delete retry attempts before their parent attempts because
+            # retry_of_ingestion_id references the parent ingestion.
+            for attempt_id in reversed(case["related_ingestion_ids"]):
+                connection.execute(
+                    text("""
+                        DELETE FROM bronze.source_records
+                        WHERE ingestion_id = :ingestion_id
+                    """),
+                    {"ingestion_id": attempt_id},
+                )
 
-            connection.execute(
-                text("""
-                    DELETE FROM audit.quarantined_records
-                    WHERE ingestion_id = :ingestion_id
-                """),
-                {"ingestion_id": ingestion_id},
-            )
+                connection.execute(
+                    text("""
+                        DELETE FROM audit.ingestion_snapshot_usage
+                        WHERE ingestion_id = :ingestion_id
+                    """),
+                    {"ingestion_id": attempt_id},
+                )
 
-            connection.execute(
-                text("""
-                    DELETE FROM audit.ingestion_snapshot_usage
-                    WHERE ingestion_id = :ingestion_id
-                """),
-                {"ingestion_id": ingestion_id},
-            )
+                connection.execute(
+                    text("""
+                        DELETE FROM audit.ingestion_leases
+                        WHERE ingestion_id = :ingestion_id
+                    """),
+                    {"ingestion_id": attempt_id},
+                )
 
-            connection.execute(
-                text("""
-                    DELETE FROM audit.ingestion_leases
-                    WHERE ingestion_id = :ingestion_id
-                """),
-                {"ingestion_id": ingestion_id},
-            )
+                connection.execute(
+                    text("""
+                        DELETE FROM audit.ingestion_runs
+                        WHERE ingestion_id = :ingestion_id
+                    """),
+                    {"ingestion_id": attempt_id},
+                )
 
             connection.execute(
                 text("""
@@ -155,14 +165,6 @@ def ingestion_factory(tmp_path: Path):
                     WHERE snapshot_id = :snapshot_id
                 """),
                 {"snapshot_id": snapshot_id},
-            )
-
-            connection.execute(
-                text("""
-                    DELETE FROM audit.ingestion_runs
-                    WHERE ingestion_id = :ingestion_id
-                """),
-                {"ingestion_id": ingestion_id},
             )
 
         storage = case["storage"]
@@ -215,31 +217,19 @@ def read_lease_state(ingestion_id: uuid.UUID):
         )
 
 
-def count_raw_records(ingestion_id: uuid.UUID) -> int:
+def count_bronze_records(ingestion_id: uuid.UUID) -> int:
     with engine.connect() as connection:
         return connection.execute(
             text("""
                 SELECT COUNT(*)
-                FROM raw.customers
+                FROM bronze.source_records
                 WHERE ingestion_id = :ingestion_id
             """),
             {"ingestion_id": ingestion_id},
         ).scalar_one()
 
 
-def count_quarantined_records(ingestion_id: uuid.UUID) -> int:
-    with engine.connect() as connection:
-        return connection.execute(
-            text("""
-                SELECT COUNT(*)
-                FROM audit.quarantined_records
-                WHERE ingestion_id = :ingestion_id
-            """),
-            {"ingestion_id": ingestion_id},
-        ).scalar_one()
-
-
-def test_successful_ingestion_loads_raw_and_quarantines_invalid_records(
+def test_successful_ingestion_loads_all_records_into_bronze(
     ingestion_factory,
 ):
     records = [
@@ -264,42 +254,54 @@ def test_successful_ingestion_loads_raw_and_quarantines_invalid_records(
 
     assert result.status == "succeeded"
     assert result.rows_read == 3
-    assert result.rows_inserted == 2
-    assert result.rows_rejected == 1
+    assert result.rows_inserted == 3
+    assert result.rows_rejected == 0
 
     assert state["status"] == "succeeded"
     assert state["rows_read"] == 3
-    assert state["rows_inserted"] == 2
-    assert state["rows_rejected"] == 1
+    assert state["rows_inserted"] == 3
+    assert state["rows_rejected"] == 0
 
-    assert count_raw_records(case["ingestion_id"]) == 2
-    assert count_quarantined_records(case["ingestion_id"]) == 1
+    assert count_bronze_records(case["ingestion_id"]) == 3
 
     with engine.connect() as connection:
-        quarantined = (
+        bronze_records = (
             connection.execute(
                 text("""
                     SELECT
-                        source_row_number,
-                        raw_record,
-                        validation_issues,
-                        source_location
-                    FROM audit.quarantined_records
+                        source_record_number,
+                        raw_data
+                    FROM bronze.source_records
                     WHERE ingestion_id = :ingestion_id
+                    ORDER BY source_record_number
                 """),
                 {"ingestion_id": case["ingestion_id"]},
             )
             .mappings()
-            .one()
+            .all()
         )
 
-    assert quarantined["source_row_number"] == 4
-    assert quarantined["raw_record"]["customerID"] == "SUCCESS-003"
-    assert quarantined["validation_issues"]
-    assert isinstance(quarantined["source_location"], dict)
+    assert [row["source_record_number"] for row in bronze_records] == [
+        2,
+        3,
+        4,
+    ]
+
+    assert [
+        row["raw_data"]["customerID"].split("-")[0]
+        for row in bronze_records
+    ] == [
+        "SUCCESS",
+        "SUCCESS",
+        "SUCCESS",
+    ]
+
+    assert bronze_records[0]["raw_data"]["gender"] == "Female"
+    assert bronze_records[1]["raw_data"]["gender"] == "Female"
+    assert bronze_records[2]["raw_data"]["gender"] == "Unknown"
 
 
-def test_all_rejected_records_can_complete_successfully(
+def test_all_invalid_records_are_persisted_in_bronze(
     ingestion_factory,
 ):
     records = [
@@ -322,15 +324,18 @@ def test_all_rejected_records_can_complete_successfully(
 
     assert result.status == "succeeded"
     assert result.rows_read == 1
-    assert result.rows_inserted == 0
-    assert result.rows_rejected == 1
+    assert result.rows_inserted == 1
+    assert result.rows_rejected == 0
 
     assert state["status"] == "succeeded"
-    assert count_raw_records(case["ingestion_id"]) == 0
-    assert count_quarantined_records(case["ingestion_id"]) == 1
+    assert state["rows_read"] == 1
+    assert state["rows_inserted"] == 1
+    assert state["rows_rejected"] == 0
+
+    assert count_bronze_records(case["ingestion_id"]) == 1
 
 
-def test_duplicate_customer_ids_across_batches_are_all_quarantined(
+def test_duplicate_customer_ids_across_batches_are_all_persisted_in_bronze(
     ingestion_factory,
 ):
     duplicate_id = "CROSS-BATCH-DUPLICATE"
@@ -340,7 +345,8 @@ def test_duplicate_customer_ids_across_batches_are_all_quarantined(
     ]
 
     records.extend(
-        make_customer(f"CROSS-BATCH-{index:04d}") for index in range(1, 1000)
+        make_customer(f"CROSS-BATCH-{index:04d}")
+        for index in range(1, 1000)
     )
 
     records.append(make_customer(duplicate_id))
@@ -363,49 +369,51 @@ def test_duplicate_customer_ids_across_batches_are_all_quarantined(
 
     assert result.status == "succeeded"
     assert result.rows_read == 1001
-    assert result.rows_inserted == 999
-    assert result.rows_rejected == 2
+    assert result.rows_inserted == 1001
+    assert result.rows_rejected == 0
 
     assert state["status"] == "succeeded"
-    assert count_raw_records(case["ingestion_id"]) == 999
-    assert count_quarantined_records(case["ingestion_id"]) == 2
+    assert state["rows_read"] == 1001
+    assert state["rows_inserted"] == 1001
+    assert state["rows_rejected"] == 0
+
+    assert count_bronze_records(case["ingestion_id"]) == 1001
 
     with engine.connect() as connection:
-        duplicate_count = connection.execute(
-            text("""
-                SELECT COUNT(*)
-                FROM audit.quarantined_records
-                WHERE ingestion_id = :ingestion_id
-                  AND raw_record ->> 'customerID' = :customer_id
-            """),
-            {
-                "ingestion_id": case["ingestion_id"],
-                "customer_id": duplicate_id,
-            },
-        ).scalar_one()
+        duplicate_records = (
+            connection.execute(
+                text("""
+                    SELECT
+                        source_record_number,
+                        raw_data ->> 'customerID' AS customer_id
+                    FROM bronze.source_records
+                    WHERE ingestion_id = :ingestion_id
+                      AND raw_data ->> 'customerID' LIKE :customer_id
+                    ORDER BY source_record_number
+                """),
+                {
+                    "ingestion_id": case["ingestion_id"],
+                    "customer_id": f"{duplicate_id}-%",
+                },
+            )
+            .mappings()
+            .all()
+        )
 
-        raw_duplicate_count = connection.execute(
-            text("""
-                SELECT COUNT(*)
-                FROM raw.customers
-                WHERE ingestion_id = :ingestion_id
-                  AND "customerID" = :customer_id
-            """),
-            {
-                "ingestion_id": case["ingestion_id"],
-                "customer_id": duplicate_id,
-            },
-        ).scalar_one()
-
-    assert duplicate_count == 2
-    assert raw_duplicate_count == 0
+    assert len(duplicate_records) == 2
+    assert [
+        row["source_record_number"] for row in duplicate_records
+    ] == [2, 1002]
 
 
 def test_failure_after_first_batch_rolls_back_all_loaded_records(
     ingestion_factory,
     monkeypatch,
 ):
-    records = [make_customer(f"ROLLBACK-{index:04d}") for index in range(1001)]
+    records = [
+        make_customer(f"ROLLBACK-{index:04d}")
+        for index in range(1001)
+    ]
 
     case = ingestion_factory(records)
 
@@ -414,7 +422,7 @@ def test_failure_after_first_batch_rolls_back_all_loaded_records(
         storage=case["storage"],
     )
 
-    original_prepare_batch = service._prepare_batch
+    original_renew_lease = service._renew_lease
     calls = 0
 
     def fail_on_second_batch(*args, **kwargs):
@@ -424,11 +432,11 @@ def test_failure_after_first_batch_rolls_back_all_loaded_records(
         if calls == 2:
             raise RuntimeError("Simulated second-batch failure.")
 
-        return original_prepare_batch(*args, **kwargs)
+        return original_renew_lease(*args, **kwargs)
 
     monkeypatch.setattr(
         service,
-        "_prepare_batch",
+        "_renew_lease",
         fail_on_second_batch,
     )
 
@@ -447,9 +455,8 @@ def test_failure_after_first_batch_rolls_back_all_loaded_records(
     assert state["status"] == "failed"
     assert state["rows_inserted"] == 0
 
-    # The first batch must also have rolled back.
-    assert count_raw_records(case["ingestion_id"]) == 0
-    assert count_quarantined_records(case["ingestion_id"]) == 0
+    # All Bronze inserts must roll back, including the first batch.
+    assert count_bronze_records(case["ingestion_id"]) == 0
 
 
 def test_transient_processing_failure_is_scheduled_by_retry_manager(
@@ -466,7 +473,7 @@ def test_transient_processing_failure_is_scheduled_by_retry_manager(
     class SimulatedSerializationFailure(Exception):
         pgcode = "40001"
 
-    def fail_during_batch_preparation(*args, **kwargs):
+    def fail_during_lease_renewal(*args, **kwargs):
         raise OperationalError(
             "simulated statement",
             {},
@@ -475,8 +482,8 @@ def test_transient_processing_failure_is_scheduled_by_retry_manager(
 
     monkeypatch.setattr(
         service,
-        "_prepare_batch",
-        fail_during_batch_preparation,
+        "_renew_lease",
+        fail_during_lease_renewal,
     )
 
     with pytest.raises(OperationalError):
@@ -494,12 +501,115 @@ def test_transient_processing_failure_is_scheduled_by_retry_manager(
     assert state["attempt_number"] == 1
     assert lease["status"] == "revoked"
 
-    # The processing transaction must have rolled back completely.
-    assert count_raw_records(case["ingestion_id"]) == 0
-    assert count_quarantined_records(case["ingestion_id"]) == 0
+    # The processing transaction must roll back completely.
+    assert count_bronze_records(case["ingestion_id"]) == 0
 
 
-def test_permanent_data_quality_failure_is_not_scheduled_for_retry(
+def test_successful_retry_does_not_duplicate_bronze_records(
+    ingestion_factory,
+    monkeypatch,
+):
+    records = [
+        make_customer("RETRY-001"),
+        make_customer("RETRY-002"),
+        make_customer("RETRY-003"),
+    ]
+
+    case = ingestion_factory(records)
+
+    service = IngestionService(
+        database_engine=engine,
+        storage=case["storage"],
+    )
+
+    class SimulatedSerializationFailure(Exception):
+        pgcode = "40001"
+
+    def fail_during_lease_renewal(*args, **kwargs):
+        raise OperationalError(
+            "simulated statement",
+            {},
+            SimulatedSerializationFailure("serialization failure"),
+        )
+
+    monkeypatch.setattr(
+        service,
+        "_renew_lease",
+        fail_during_lease_renewal,
+    )
+
+    with pytest.raises(OperationalError):
+        service.process(
+            ingestion_id=case["ingestion_id"],
+            worker_id=case["worker_id"],
+        )
+
+    # The failed attempt must leave no Bronze records.
+    assert count_bronze_records(case["ingestion_id"]) == 0
+
+    # Make the scheduled retry immediately eligible.
+    with engine.begin() as connection:
+        connection.execute(
+            text("""
+                UPDATE audit.ingestion_runs
+                SET next_retry_at = completed_at
+                WHERE ingestion_id = :ingestion_id
+            """),
+            {"ingestion_id": case["ingestion_id"]},
+        )
+
+    retry_dispatches = service.retry_manager.create_due_retries(
+        worker_id=case["worker_id"],
+        config_bundle=load_config_bundle(),
+    )
+
+    assert len(retry_dispatches) == 1
+
+    retry = retry_dispatches[0]
+
+    assert retry.status == "running"
+    assert retry.retry_of_ingestion_id == case["ingestion_id"]
+    assert retry.attempt_number == 2
+    assert retry.lease_generation == 1
+
+    # Register the child attempt for fixture cleanup.
+    case["related_ingestion_ids"].append(retry.ingestion_id)
+
+    retry_service = IngestionService(
+        database_engine=engine,
+        storage=case["storage"],
+    )
+
+    result = retry_service.process(
+        ingestion_id=retry.ingestion_id,
+        worker_id=retry.worker_id,
+        lease_generation=retry.lease_generation,
+    )
+
+    assert result.status == "succeeded"
+    assert result.rows_read == 3
+    assert result.rows_inserted == 3
+    assert result.rows_rejected == 0
+
+    # Parent failed attempt has no records; successful retry has exactly 3.
+    assert count_bronze_records(case["ingestion_id"]) == 0
+    assert count_bronze_records(retry.ingestion_id) == 3
+
+    with engine.connect() as connection:
+        positions = connection.execute(
+            text("""
+                SELECT source_record_number
+                FROM bronze.source_records
+                WHERE ingestion_id = :ingestion_id
+                ORDER BY source_record_number
+            """),
+            {"ingestion_id": retry.ingestion_id},
+        ).scalars().all()
+
+    assert positions == [2, 3, 4]
+
+
+def test_permanent_processing_failure_is_not_scheduled_for_retry(
     ingestion_factory,
     monkeypatch,
 ):
@@ -510,18 +620,18 @@ def test_permanent_data_quality_failure_is_not_scheduled_for_retry(
         storage=case["storage"],
     )
 
-    def fail_with_data_quality_error(*args, **kwargs):
-        raise DataQualityError("Simulated non-retryable data-quality failure.")
+    def fail_with_value_error(*args, **kwargs):
+        raise ValueError("Simulated invalid source processing configuration.")
 
     monkeypatch.setattr(
         service,
-        "_prepare_batch",
-        fail_with_data_quality_error,
+        "_renew_lease",
+        fail_with_value_error,
     )
 
     with pytest.raises(
-        DataQualityError,
-        match="Simulated non-retryable data-quality failure",
+        ValueError,
+        match="Simulated invalid source processing configuration",
     ):
         service.process(
             ingestion_id=case["ingestion_id"],
@@ -532,13 +642,12 @@ def test_permanent_data_quality_failure_is_not_scheduled_for_retry(
     lease = read_lease_state(case["ingestion_id"])
 
     assert state["status"] == "failed"
-    assert state["error_code"] == "permanent_processing_failure"
+    assert state["error_code"] == "source_or_configuration_failure"
     assert state["next_retry_at"] is None
     assert state["attempt_number"] == 1
     assert lease["status"] == "revoked"
 
-    assert count_raw_records(case["ingestion_id"]) == 0
-    assert count_quarantined_records(case["ingestion_id"]) == 0
+    assert count_bronze_records(case["ingestion_id"]) == 0
 
 
 def test_lost_lease_does_not_delegate_failure_recording(
@@ -581,8 +690,7 @@ def test_lost_lease_does_not_delegate_failure_recording(
 
     assert state["status"] == "running"
     assert state["next_retry_at"] is None
-    assert count_raw_records(case["ingestion_id"]) == 0
-    assert count_quarantined_records(case["ingestion_id"]) == 0
+    assert count_bronze_records(case["ingestion_id"]) == 0
 
 
 def test_worker_with_revoked_lease_cannot_process_ingestion(
@@ -619,5 +727,4 @@ def test_worker_with_revoked_lease_cannot_process_ingestion(
 
     # A stale worker must not mark the ingestion failed or succeeded.
     assert state["status"] == "running"
-    assert count_raw_records(case["ingestion_id"]) == 0
-    assert count_quarantined_records(case["ingestion_id"]) == 0
+    assert count_bronze_records(case["ingestion_id"]) == 0

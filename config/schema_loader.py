@@ -1,9 +1,10 @@
 
+import hashlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
-
 
 SUPPORTED_DATA_TYPES = {
     "string",
@@ -20,6 +21,15 @@ SUPPORTED_SEVERITIES = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class LoadedSchema:
+    """Validated schema and its source-file metadata."""
+
+    path: Path
+    schema: dict[str, Any]
+    checksum: str
+
+
 def validate_schema_config(schema: dict[str, Any]) -> None:
     """Validate the structure and definitions of a schema configuration."""
 
@@ -27,7 +37,6 @@ def validate_schema_config(schema: dict[str, Any]) -> None:
         raise ValueError("Schema configuration must be a YAML mapping.")
 
     required_sections = {"dataset", "columns", "constraints"}
-
     missing_sections = required_sections - schema.keys()
 
     if missing_sections:
@@ -192,8 +201,8 @@ def validate_schema_config(schema: dict[str, Any]) -> None:
             )
 
 
-def load_schema(schema_path: Path) -> dict[str, Any]:
-    """Load a YAML schema file and validate its configuration."""
+def load_schema_with_checksum(schema_path: Path) -> LoadedSchema:
+    """Load, validate and checksum a schema from the same file contents."""
 
     schema_path = Path(schema_path)
 
@@ -210,9 +219,10 @@ def load_schema(schema_path: Path) -> dict[str, Any]:
     if schema_path.suffix.lower() not in {".yaml", ".yml"}:
         raise ValueError("Schema configuration must be a YAML file.")
 
+    raw_bytes = schema_path.read_bytes()
+
     try:
-        with schema_path.open("r", encoding="utf-8") as file:
-            schema = yaml.safe_load(file)
+        schema = yaml.safe_load(raw_bytes)
 
     except yaml.YAMLError as exc:
         raise ValueError(
@@ -221,4 +231,14 @@ def load_schema(schema_path: Path) -> dict[str, Any]:
 
     validate_schema_config(schema)
 
-    return schema
+    return LoadedSchema(
+        path=schema_path,
+        schema=schema,
+        checksum=hashlib.sha256(raw_bytes).hexdigest(),
+    )
+
+
+def load_schema(schema_path: Path) -> dict[str, Any]:
+    """Load a YAML schema file and validate its configuration."""
+
+    return load_schema_with_checksum(schema_path).schema

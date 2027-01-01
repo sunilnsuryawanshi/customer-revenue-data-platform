@@ -1,7 +1,6 @@
 import json
 import logging
 import math
-import re
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -14,9 +13,9 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
-from config.config_loader import BASE_DIR, load_config_bundle
+from config.config_loader import load_config_bundle
 from config.database import engine as default_engine
-from config.schema_loader import load_schema
+from config.schema_resolver import resolve_schema
 from ingestion.adapters import FileSourceAdapter
 from ingestion.retry_manager import RetryManager
 from ingestion.snapshot_manager import SnapshotStorage
@@ -231,26 +230,18 @@ class IngestionService:
 
         schema_name = metadata["schema_name"]
 
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", schema_name):
-            raise ValueError("Invalid registered schema name.")
-
         if source_config.schema_name != schema_name:
             raise ValueError("Registered schema name does not match config.")
 
         if str(source_config.schema_version) != str(metadata["schema_version"]):
             raise ValueError("Registered schema version does not match config.")
 
-        schema_path = BASE_DIR / "config" / "schemas" / f"{schema_name}.yaml"
+        resolved_schema = resolve_schema(
+            schema_name=schema_name,
+            expected_version=source_config.schema_version,
+        )
 
-        schema = load_schema(schema_path)
-
-        if schema["dataset"]["name"] != schema_name:
-            raise ValueError("Loaded schema name does not match registration.")
-
-        if str(schema["dataset"]["version"]) != str(metadata["schema_version"]):
-            raise ValueError("Loaded schema version does not match registration.")
-
-        return source_config, schema
+        return source_config, resolved_schema.schema
 
     def _renew_lease(
         self,

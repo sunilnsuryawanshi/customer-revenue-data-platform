@@ -88,3 +88,82 @@ def test_validation_issue_is_immutable():
         assert False, "Expected immutable ValidationIssue."
     except AttributeError:
         pass
+
+
+
+from validation.models import (
+    BronzeRecord,
+    BronzeValidationIssue,
+    RecordValidationResult,
+    ValidationBatchResult,
+    ValidationSummary,
+)
+
+
+def test_bronze_record_creation():
+    record = BronzeRecord(
+        record_id=101,
+        raw_data={"customerID": "C001"},
+    )
+
+    assert record.record_id == 101
+    assert record.raw_data["customerID"] == "C001"
+
+
+def test_record_validation_result():
+    result = RecordValidationResult(
+        record_id=101,
+        outcome="REJECTED",
+        issues=(
+            BronzeValidationIssue(
+                record_id=101,
+                column_name="tenure",
+                rule="data_type",
+                severity="ERROR",
+                message="Expected integer.",
+                value="invalid",
+            ),
+        ),
+    )
+
+    assert result.record_id == 101
+    assert result.outcome == "REJECTED"
+    assert len(result.issues) == 1
+
+
+def test_validation_batch_counts():
+    batch = ValidationBatchResult(
+        record_results=[
+            RecordValidationResult(101, "ACCEPTED"),
+            RecordValidationResult(102, "REJECTED"),
+            RecordValidationResult(103, "ACCEPTED"),
+        ],
+    )
+
+    assert batch.records_evaluated == 3
+    assert batch.records_accepted == 2
+    assert batch.records_rejected == 1
+
+
+def test_validation_summary_quality_status():
+    passed = ValidationSummary(100, 100, 0)
+    partial = ValidationSummary(100, 90, 10)
+    rejected = ValidationSummary(100, 0, 100)
+
+    assert passed.quality_status == "PASSED"
+    assert partial.quality_status == "PARTIAL"
+    assert rejected.quality_status == "REJECTED_ALL"
+
+
+def test_dataset_level_validation_issue():
+    issue = BronzeValidationIssue(
+        record_id=None,
+        column_name=None,
+        rule="unexpected_column",
+        severity="WARNING",
+        message="Unexpected dataset column found.",
+    )
+
+    assert issue.record_id is None
+    assert issue.column_name is None
+    assert issue.severity == "WARNING"
